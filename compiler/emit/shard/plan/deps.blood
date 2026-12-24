@@ -483,6 +483,9 @@ priv fn emit_refs_cache() -> NomDigestCache { NomDigestCache { base: std.hash.Bl
 
 /// The refs table's digest in slot order. A body names each callee, const and layout only by its
 /// slot, so this tells apart two units that differ in which slot holds which definition.
+/// It hashes the ids as written: a unit id comes from a symbol or content hash and a layout id
+/// from a lineage minted from the name alone (`new_lineage_packed`), so two stores that load the
+/// same sources agree on it. Where they do not, the stamp misses and the object is rebuilt.
 priv fn emit_refs_key_into(refs: Vec<Option<blood.link.DefRef>>, mut buf: Vec<u8>) -> blood.Hash {
     buf.clear()
     bind.Pack.pack(refs, mut buf.items)
