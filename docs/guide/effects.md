@@ -19,7 +19,8 @@ test "clock" {
 ```
 
 - One `provide` sorts deps and drops stateful layers LIFO. Wrapping layers (`layer S.Wrap: S needs { S }`) stack left to right above the base regardless of base position (`provide { S.Live, S.Auth, S.Log }` puts `S.Log` closest to the body).
-- A service is an open interface, for pure code too: a library asks with `needs { S }`, and any package can write a `layer`.
+- A service is an open interface, also for pure code: a library asks `needs { S }`; any package can write a `layer`.
+- `provide` is lexical: closures and layers made outside keep their services (`dead_provide`).
 - Single-service layers are bare (`S = L` disambiguates); `bundle B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
 - Layers take `view`/`move` state (`mut`: `layer_captures_borrow`), may declare `fails`, bind `let` steps, and register `defer`/`errdefer` calls (one direct non-generic call, no nested args; `errdefer` cannot fail); ops narrow/omit the op's `fails`.
 
@@ -43,11 +44,11 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
 ```
 
 - `fail .NotFound`, `fail .Bad { code: 42 }`, `fail .Bad(42)` infer the type from the unique `fails` variant.
-- `?` propagates. On a `Result<T, E>` it returns `.Err(e)` if the fn returns a `Result`, which must have the same `E`. Otherwise (a fn with `fails { E }`, a `try`, a test) it raises `e`; `E` must be an error type, not `str`. On an `Option` it works only in a fn that returns an `Option`, and returns `.None`. `??` defaults a failure or `.None` (right-associative). `try f()`, or `try { .. }` with no `catch`, turns one error type into a `Result<T, E>`.
+- `?` propagates. On a `Result<T, E>` it returns `.Err(e)` if the fn returns a `Result`, which must have the same `E`. Otherwise (a fn with `fails { E }`, `try`, test) it raises `e`; `E` must be an error type, not `str`. On an `Option` it returns `.None`, only in a fn returning an `Option`. `??` defaults a failure or `.None` (right-associative). `try f()`, or `try { .. }` with no `catch`, turns one error type into a `Result<T, E>`.
 - `try { .. } catch { .. }`: name an enum error's variant; `|` joins patterns, even across error types; cover every failure or end `_ => ?` / `_ => v`. `SilentCatch`/`EmptyCatchSwallow` warn on dropping catch-alls or `()`/`""` arms.
 - `catch` guards must be pure read-only: no assignment, mutation, move, `defer`, `fail`, or `needs` calls (`invalid_pattern_guard`).
-- `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1; catch them to say more.
-- A last arm `e => ..` catches what the earlier arms leave. If that's one error type, `"$e"` prints it (with `Show`). If it's several, `e` can only be raised again (`fail e`), so give each type its own arm: `std.sys.IoError { path, kind } => ..`.
+- `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1.
+- A last arm `e => ..` catches the rest. For one error type, `"$e"` prints it (with `Show`). For several, `e` can only be re-raised (`fail e`); give each type its own arm: `std.sys.IoError { path, kind } => ..`.
 
 ## defer and errdefer
 
@@ -60,7 +61,7 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 ```
 
 - `defer action` runs reverse on fallthrough, `return`, `?`, `fail`, `break`, `continue`; traps skip defers. `errdefer action`/`errdefer { .. }` runs only on failure and cannot fail.
-- `defer close(move fd)?` propagates on normal exit; an existing failure wins during unwinding. Handle cleanup errors locally before returning a linear value, or the transfer is cancelled (`linear_not_consumed`).
+- `defer close(move fd)?` propagates on normal exit; an existing failure wins during unwinding. Handle cleanup errors before returning a linear value, or the transfer is cancelled (`linear_not_consumed`).
 - Jumping out of an action (including `?` early return) is `jump_out_of_defer`.
 
 ## Diagnostic codes
@@ -68,7 +69,7 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 | Code | Raised when / fix |
 |---|---|
 | `unhandled_failure` | `try`/fn misses a failure: catch or add to `fails` |
-| `unreachable_catch_arm` | arm that can't match: delete it, or check the error's type |
+| `unreachable_catch_arm` | arm can't match: delete it or check the error's type |
 | `service_wiring` | `provide` capability fn cannot hold, or no provider: add `needs` or provide at root |
 | `missing_provider` | layer needs unprovided service: add to same `provide` or `needs` one level up |
 

@@ -1,0 +1,114 @@
+/// `dead_provide`: a `provide { L } { .. }` whose layer `L` nothing in the definition reaches. Every
+/// use of a provided layer is one `Evidence.Impl` row naming it in the checked graph: a service op
+/// call in the block, a call of a `fn` that needs the service, a closure written in the block, and
+/// a layer wired with it all mint one. A layer with no row is wired for nothing.
+///
+/// The usual cause is a `provide` wrapped around a call to a closure or a layer that was made
+/// outside the block (`provide { L } { body() }`): each keeps the services it was made with, so the
+/// block rebinds nothing for it.
+///
+/// Only a layer whose services are all Blood services with operations is judged: an
+/// `extern service`, a marker service (`std.mem.Arena`) or a bundle passes no evidence. A layer
+/// that serves the service an `assert` in the definition reports to is skipped too, since that use
+/// stays off the graph (`assert_record_provider`).
+namespace blood.lint;
+
+/// Add the row of every layer an `Evidence.Impl` in `g` or its nested closures names. Returns
+/// `false` when a row does not resolve or `fuel` runs out with closures left, so nothing is judged.
+priv fn collect_layer_evidence_in(env: blood.Sigs, g: blood.cfg.Cfg, fuel: u64, mut out: Set<u32>) -> bool {
+    for ev in g.evidence {
+        if ev is blood.Evidence.Impl { slot, .. } && slot.slots.len() != 0 {
+            let .Some(row) = blood.row_at(env, slot) else { return false }
+            let _ = out.insert(row)
+        }
+    }
+    if g.closures.rows.len() == 0u64 { return true }
+    if fuel == 0u64 { return false }
+    for i in 0..g.closures.rows.len() {
+        if !collect_layer_evidence_in(env, g.closures.rows[i].body, fuel - 1u64, mut out) { return false }
+    }
+    true
+}
+
+/// The env row a `provide` entry's reference resolves to, when it names an external definition.
+priv fn provide_entry_row(subject: LintSubject, target: std.meta.Def) -> Option<u32> {
+    if target.id >= subject.def.refs.len() { return Option.None }
+    let blood.DefRef.External { slot } = subject.def.refs[target.id] else { return Option.None }
+    arena_def_sig_row(subject, slot)
+}
+
+/// The row of the layer expression `e` of a `provide` entry: a bare layer (`L`) or a layer made
+/// with arguments (`L(x)`).
+priv fn provide_layer_expr_row(subject: LintSubject, e: std.meta.Expr) -> Option<u32> {
+    if e.id >= subject.def.exprs.len() { return Option.None }
+    match subject.def.exprs[e.id] {
+        std.meta.ExprNode.Def { target } => provide_entry_row(subject, target)
+        std.meta.ExprNode.Call { callee, .. } => provide_entry_row(subject, callee)
+        _ => Option.None
+    }
+}
+
+/// Whether the layer at `row` can be judged: it is a layer, each service it serves is a Blood
+/// service with operations, and none is in `asserts` (the services this definition's `assert`s
+/// report to).
+priv fn provide_layer_judged(env: blood.Sigs, row: u32, asserts: Set<u32>) -> bool {
+    let blood.SigNode.Layer { services, .. } = env.sig_view(row.to_u64()).node else { return false }
+    if services.len() == 0u64 { return false }
+    for path in services {
+        let .Some(svc) = blood.row_from(env, row, path) else { return false }
+        if svc.to_u64() >= env.sig_count() || asserts.contains(svc) { return false }
+        if !env.sig_view(svc.to_u64()).takes_evidence() { return false }
+    }
+    true
+}
+
+priv fn flag_dead_provide(subject: LintSubject, row: u32, eid: u64, used: Set<u32>, asserts: Set<u32>, mut seen: Set<u64>, mut out: LintReport) {
+    if used.contains(row) || !provide_layer_judged(subject.env, row, asserts) { return }
+    if !seen.insert((eid << 32u64) | row.to_u64()) { return }
+    let ru = row.to_u64()
+    let name = if ru < subject.env.names.len() && subject.env.names[ru] != "" { blood.ingest.vis_label(subject.env.names[ru]) } else { "this layer" }
+    flag_finding(mut out, RuleId.DeadProvide, subject.def_name, blood.Site.Expr { id: eid.to_u32() },
+        "`provide { $name }` reaches nothing: no service op, call, closure or layer in `${subject.label()}` uses it. A closure or a layer made outside the block keeps the services it was made with",
+        "drop `$name` from the `provide`, or write the `provide` inside the closure that should see it; or allow `dead_provide` in blood-lint.json")
+}
+
+/// Rule: `DeadProvide` — flag each layer a `provide` in `checked` wires that no `Evidence.Impl`
+/// in any body of the definition names.
+pub fn check_dead_provide(subject: LintSubject, checked: blood.Checked, has_synthetic: bool, synthetic: Set<u32>, mut out: LintReport) {
+    let n = subject.def.exprs.len()
+    if n > std.u32.MAX.to_u64() { return }
+    let any = for e in subject.def.exprs { if e is std.meta.ExprNode.Provide | std.meta.ExprNode.ProvideItems { break true } } else { false }
+    if !any { return }
+    let used: Set<u32> = Set.new<u32>()
+    if !collect_layer_evidence_in(subject.env, checked.cfg, MAX_LINT_DEPTH, mut used) { return }
+    for op in checked.ops { if !collect_layer_evidence_in(subject.env, op, MAX_LINT_DEPTH, mut used) { return } }
+    if checked.step_cfg is Option.Some(sc) && !collect_layer_evidence_in(subject.env, sc, MAX_LINT_DEPTH, mut used) { return }
+    let asserts: Set<u32> = Set.new<u32>()
+    for e in subject.def.exprs {
+        if e is std.meta.ExprNode.Assert { service, .. } {
+            let .Some(row) = provide_entry_row(subject, service) else { return }
+            let _ = asserts.insert(row)
+        }
+    }
+    let seen: Set<u64> = Set.new<u64>()
+    for eid in 0..n {
+        if has_synthetic && synthetic.contains(eid.to_u32()) { continue }
+        match subject.def.exprs[eid] {
+            std.meta.ExprNode.Provide { services, .. } => {
+                for target in services {
+                    if provide_entry_row(subject, target) is Option.Some(row) { flag_dead_provide(subject, row, eid, used, asserts, mut seen, mut out) }
+                }
+            }
+            std.meta.ExprNode.ProvideItems { items, .. } => {
+                for item in items {
+                    let layer = match item {
+                        std.meta.ProvideItem.Wiring { item: arg } => arg.value
+                        std.meta.ProvideItem.Service { layer, .. } => layer
+                    }
+                    if provide_layer_expr_row(subject, layer) is Option.Some(row) { flag_dead_provide(subject, row, eid, used, asserts, mut seen, mut out) }
+                }
+            }
+            _ => ()
+        }
+    }
+}
