@@ -74,6 +74,9 @@ or a `mut` argument in a later position, is locked from the start, so later argu
 Passing the same place twice, once as `mut`, is `call_aliases` or `aliased_call_arguments`.
 ([`r7`](examples/ownership-spec/r7.blood))
 
+`x += f(mut x)` is `live_view`: `+=` reads `x` before `f` runs, so the store drops what `f` wrote.
+Use `let n = f(mut x)`, then `x += n`. `s.n += take(mut s.buf)` is fine: separate fields.
+
 ### 8. A `mut` place can be empty for a while
 
 You can move `p.a` out and put a new value back, without Rust's `mem::replace`. If any exit leaves it
