@@ -466,7 +466,7 @@ priv fn emit_unit_refs_digest_with(refs: Vec<Option<blood.link.DefRef>>, dep: Sh
 
 /// Compile-time BLAKE3 `derive_key` chaining values for shard dependency and stamp digests.
 priv const EMIT_UNIT_REFS_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.unit-refs.v2")
-priv const EMIT_MEMBER_STAMP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.member.v1")
+priv const EMIT_MEMBER_STAMP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.member.v2")
 priv const EMIT_CALLEE_DEP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.callee.v2")
 priv const EMIT_CONSTREF_DEP_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.constref.v2")
 priv const EMIT_NOM_LABEL_CV: [u32; 8] = std.hash.derive_key_cv_short("b2.shard.nom-label.v1")
@@ -481,24 +481,36 @@ priv fn emit_digest_cv(cv: [u32; 8], bytes: [u8]) -> blood.Hash {
 
 priv fn emit_refs_cache() -> NomDigestCache { NomDigestCache { base: std.hash.Blake3.derive_key_from_cv(EMIT_UNIT_REFS_CV) } }
 
-/// The one definition of `CachedFnRow.uhash` (`b2.shard.member.v1`), reusing caller scratch `mbuf`.
-priv fn emit_member_stamp_ref_into(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_digest: blood.Hash, mut mbuf: Vec<u8>) -> blood.Hash {
+/// The refs table's digest in slot order. A body names each callee, const and layout only by its
+/// slot, so this tells apart two units that differ in which slot holds which definition.
+priv fn emit_refs_key_into(refs: Vec<Option<blood.link.DefRef>>, mut buf: Vec<u8>) -> blood.Hash {
+    buf.clear()
+    bind.Pack.pack(refs, mut buf.items)
+    emit_digest_cv(EMIT_PLAN_REFS_KEY_CV, buf.view_of())
+}
+
+/// The one definition of `CachedFnRow.uhash` (`b2.shard.member.v2`), reusing caller scratch `mbuf`.
+/// `refs_key` (`emit_refs_key_into`) says which slot holds which definition; `refs_digest`
+/// (`emit_unit_refs_digest_with`) covers what those definitions are, as an unordered set.
+priv fn emit_member_stamp_ref_into(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_key: blood.Hash, refs_digest: blood.Hash, mut mbuf: Vec<u8>) -> blood.Hash {
     mbuf.clear()
     bind.Pack.pack(unit_hash, mut mbuf.items)
     if label_by_id.get_view(id) is Option.Some(lbl) { bind.Pack.pack(lbl, mut mbuf.items) }
+    bind.Pack.pack(refs_key, mut mbuf.items)
     bind.Pack.pack(refs_digest, mut mbuf.items)
     emit_digest_cv(EMIT_MEMBER_STAMP_CV, mbuf.view_of())
 }
 
-/// The one definition of `CachedFnRow.uhash` (`b2.shard.member.v1`).
-priv fn emit_member_stamp_ref(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_digest: blood.Hash) -> blood.Hash {
+/// `emit_member_stamp_ref_into` with its own scratch buffer.
+priv fn emit_member_stamp_ref(label_by_id: Map<blood.link.UnitId, str>, id: blood.link.UnitId, unit_hash: blood.Hash, refs_key: blood.Hash, refs_digest: blood.Hash) -> blood.Hash {
     let mbuf: Vec<u8> = Vec.with_capacity_u8(128u64)
-    emit_member_stamp_ref_into(label_by_id, id, unit_hash, refs_digest, mut mbuf)
+    emit_member_stamp_ref_into(label_by_id, id, unit_hash, refs_key, refs_digest, mut mbuf)
 }
 
 fn emit_row_stamp(dep: ShardDepIndex, id: blood.link.UnitId, unit_hash: blood.Hash, refs: Vec<Option<blood.link.DefRef>>, mut nc: NomDigestCache) -> blood.Hash {
+    let rh = emit_refs_key_into(refs, mut nc.ck)
     let rdig = emit_unit_refs_digest_with(refs, dep, mut nc)
-    emit_member_stamp_ref_into(dep.label_by_id, id, unit_hash, rdig, mut nc.ck)
+    emit_member_stamp_ref_into(dep.label_by_id, id, unit_hash, rh, rdig, mut nc.ck)
 }
 
 priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map<blood.link.UnitId, (blood.Hash, blood.Hash)>, dirty: Set<blood.link.UnitId>, record: bool, span: ChunkSpan) -> (Vec<blood.Hash>, Vec<(blood.link.UnitId, blood.Hash, blood.Hash)>, bool) {
@@ -509,8 +521,7 @@ priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map
     for i in span.start.to_u64()..span.end.to_u64() {
         let fu = units[i]
         if !record && !has_held { out.push(emit_row_stamp(dep, fu.id, fu.unit.hash, fu.refs, mut nc)); continue }
-        nc.ck.clear(); bind.Pack.pack(fu.refs, mut nc.ck.items)
-        let rh = emit_digest_cv(EMIT_PLAN_REFS_KEY_CV, nc.ck.view_of())
+        let rh = emit_refs_key_into(fu.refs, mut nc.ck)
         let rdig = if !has_held {
             missed = true; emit_unit_refs_digest_with(fu.refs, dep, mut nc)
         } else {
@@ -522,7 +533,7 @@ priv fn emit_row_stamp_span(dep: ShardDepIndex, units: [DirectFnUnit], held: Map
                 _ => { missed = true; emit_unit_refs_digest_with(fu.refs, dep, mut nc) }
             }
         }
-        out.push(emit_member_stamp_ref_into(dep.label_by_id, fu.id, fu.unit.hash, rdig, mut nc.ck))
+        out.push(emit_member_stamp_ref_into(dep.label_by_id, fu.id, fu.unit.hash, rh, rdig, mut nc.ck))
         if record { rows.push((fu.id, rh, rdig)) }
     }
     (out, rows, missed)

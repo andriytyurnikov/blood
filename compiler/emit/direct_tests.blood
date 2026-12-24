@@ -5493,9 +5493,10 @@ test "direct emission preserves host QuoteDef lineages across slots and validate
     let stale_cs = CachedPlanStamps { nom_key: emit_dep_nom_key(stale_dep), callees: [], consts: [], rows: [(qf_u.id, v1_rh, bogus_rd)] }
     let (got_stamps, _) = emit_plan_stamps_resolve(stale_dep, stale_tbl, [qf_u.clone()], 1u64, Option.Some(stale_cs))
     let nc_ref = emit_refs_cache()
-    let want_stamp = emit_member_stamp_ref(stale_dep.label_by_id, qf_u.id, qf_u.unit.hash, emit_unit_refs_digest_with(qf_refs, stale_dep, mut nc_ref))
+    let want_rh = blood.digest(EMIT_PLAN_REFS_KEY_DOMAIN, rbytes.view_of())
+    let want_stamp = emit_member_stamp_ref(stale_dep.label_by_id, qf_u.id, qf_u.unit.hash, want_rh, emit_unit_refs_digest_with(qf_refs, stale_dep, mut nc_ref))
     assert got_stamps.len() == 1u64 && got_stamps[0].eq(want_stamp)
-    assert !want_stamp.eq(emit_member_stamp_ref(stale_dep.label_by_id, qf_u.id, qf_u.unit.hash, bogus_rd))
+    assert !want_stamp.eq(emit_member_stamp_ref(stale_dep.label_by_id, qf_u.id, qf_u.unit.hash, want_rh, bogus_rd))
 }
 
 priv fn ed_prepare_partial_no_sources(

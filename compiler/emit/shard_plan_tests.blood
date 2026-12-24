@@ -694,7 +694,8 @@ test "a shard row's member stamp is exactly the one a patch recomputes" {
     for i in 0..units.len() {
         assert rows[i].uhash.eq(emit_row_stamp(dep, units[i].id, units[i].unit.hash, units[i].refs, mut nc))
         let fresh = emit_refs_cache()
-        assert rows[i].uhash.eq(emit_member_stamp_ref(dep.label_by_id, units[i].id, units[i].unit.hash, emit_unit_refs_digest_with(units[i].refs, dep, mut fresh)))
+        let rkey = blood.digest(EMIT_PLAN_REFS_KEY_DOMAIN, blood.codec.pack(units[i].refs).view_of())
+        assert rows[i].uhash.eq(emit_member_stamp_ref(dep.label_by_id, units[i].id, units[i].unit.hash, rkey, emit_unit_refs_digest_with(units[i].refs, dep, mut fresh)))
     }
     // Another definition's hash never stamps as this row's, so a patch falls back instead of splicing.
     assert !emit_row_stamp(dep, units[0u64].id, ed_hash(999u64), units[0u64].refs, mut nc).eq(rows[0u64].uhash)
@@ -2514,9 +2515,10 @@ test "emit_row_stamps_impl matches domain digests and serial order across cold, 
         mbuf.clear()
         bind.Pack.pack(units[i].unit.hash, mut mbuf.items)
         if dep.label_by_id.get_view(units[i].id) is Option.Some(lbl) { bind.Pack.pack(lbl, mut mbuf.items) }
+        bind.Pack.pack(r1[i].1, mut mbuf.items)
         bind.Pack.pack(r1[i].2, mut mbuf.items)
-        assert s1[i].eq(blood.digest("b2.shard.member.v1", mbuf.view_of()))
-        assert s1[i].eq(emit_member_stamp_ref(dep.label_by_id, units[i].id, units[i].unit.hash, r1[i].2))
+        assert s1[i].eq(blood.digest("b2.shard.member.v2", mbuf.view_of()))
+        assert s1[i].eq(emit_member_stamp_ref(dep.label_by_id, units[i].id, units[i].unit.hash, r1[i].1, r1[i].2))
         held.insert(r1[i].0, (r1[i].1, r1[i].2))
     }
     let (ws1, wr1, wm1) = emit_row_stamps_impl(dep, uv, held, Set.new(), true, 1u64)
@@ -2530,6 +2532,54 @@ test "emit_row_stamps_impl matches domain digests and serial order across cold, 
     for i in 0u64..130u64 {
         assert ws1[i].eq(s1[i]) && ws4[i].eq(s1[i]) && ds1[i].eq(s1[i]) && ds4[i].eq(s1[i])
         assert wr1[i].2.eq(r1[i].2) && wr4[i].2.eq(r1[i].2) && dr1[i].2.eq(r1[i].2) && dr4[i].2.eq(r1[i].2)
+    }
+}
+
+test "a member stamp separates units whose refs name the same definitions in different slots" {
+    let base = efc_sample_table(blood.drive_core.host_target_triple(), false)?
+    let c0 = blood.link.unit_id_name(compiler.public_symbol("blood.emit.spt_ro_c0"))
+    let c1 = blood.link.unit_id_name(compiler.public_symbol("blood.emit.spt_ro_c1"))
+    let r0 = blood.link.unit_id_name(compiler.public_symbol("blood.emit.spt_ro_r0"))
+    let r1 = blood.link.unit_id_name(compiler.public_symbol("blood.emit.spt_ro_r1"))
+    let l0 = blood.link.layout_id_content(ed_hash(921001u64))
+    let l1 = blood.link.layout_id_content(ed_hash(921002u64))
+    let noms: Vec<blood.link.NominalLayout> = [
+        blood.link.NominalLayout.Struct { id: l0, fields: [], field_ranges: [], types: [], defs: [] },
+        blood.link.NominalLayout.Struct { id: l1, fields: [], field_ranges: [], types: [], defs: [] },
+    ]
+    let abis: Vec<blood.link.CalleeAbi> = [blood.link.CalleeAbi { id, params: [], return_type: 0u32, caller_site: false, types: [compiler.BirTypeNode.Unit], defs: [] } for id in [c0, c1, r0, r1]]
+    let callees: Vec<FrozenCalleeEntry> = [FrozenCalleeEntry { id: abi.id, abi: abi.clone(), failure: Option.None } for abi in abis]
+    let dep = emit_shard_dep_index(EmitFrozenTable { nominals: noms, callees, labels: [], rt_callees: [abis[2].clone(), abis[3].clone()], rt_failures: [], ..base })
+    let fn0: Option<blood.link.DefRef> = Option.Some(blood.link.DefRef.Unit { id: c0 })
+    let fn1: Option<blood.link.DefRef> = Option.Some(blood.link.DefRef.Unit { id: c1 })
+    let rt0: Option<blood.link.DefRef> = Option.Some(blood.link.DefRef.Unit { id: r0 })
+    let rt1: Option<blood.link.DefRef> = Option.Some(blood.link.DefRef.Unit { id: r1 })
+    let ly0: Option<blood.link.DefRef> = Option.Some(blood.link.DefRef.Layout { id: l0 })
+    let ly1: Option<blood.link.DefRef> = Option.Some(blood.link.DefRef.Layout { id: l1 })
+    // The body names slots only, so each pair is two programs with one unit hash.
+    let pairs: Vec<(Vec<Option<blood.link.DefRef>>, Vec<Option<blood.link.DefRef>>)> = [
+        ([fn0, fn1], [fn1, fn0]),
+        ([ly0, ly1], [ly1, ly0]),
+        ([rt0, rt1], [rt1, rt0]),
+        ([fn0, fn1, fn0], [fn0, fn1, fn1]),
+        ([Option.None, fn0], [fn0, Option.None]),
+    ]
+    let nc = emit_refs_cache()
+    for (a, b) in pairs {
+        let mk = ed_dummy_fn_unit("fn_ref_order", 16u64)
+        let sa = emit_row_stamp(dep, mk.id, mk.unit.hash, a, mut nc)
+        let sb = emit_row_stamp(dep, mk.id, mk.unit.hash, b, mut nc)
+        assert !sa.eq(sb)
+        assert emit_row_stamp(dep, mk.id, mk.unit.hash, a, mut nc).eq(sa)
+        // The recording path, and a warm row recorded for the other order, agree with it.
+        let ua: Vec<DirectFnUnit> = [DirectFnUnit { refs: a.clone(), ..mk.clone() }]
+        let ub: Vec<DirectFnUnit> = [DirectFnUnit { refs: b.clone(), ..mk.clone() }]
+        let (cold, rows, _) = emit_row_stamps_impl(dep, ua.view_of(), Map.new(), Set.new(), true, 1u64)
+        assert cold[0].eq(sa)
+        let held: Map<blood.link.UnitId, (blood.Hash, blood.Hash)> = Map.new()
+        held.insert(rows[0].0, (rows[0].1, rows[0].2))
+        let (warm, _, _) = emit_row_stamps_impl(dep, ub.view_of(), held, Set.new(), true, 1u64)
+        assert warm[0].eq(sb)
     }
 }
 
