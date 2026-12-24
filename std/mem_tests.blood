@@ -454,6 +454,37 @@ test "volatile_zero_slice handles empty, single, odd, large, Vec, array, generic
     }
 }
 
+/// C's `memchr` hands back an address inside `xs`, and `memcpy` reads through it later.
+priv extern service KeepProbe {
+    fn find(@ptr xs: [u8], c: i32, n: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "memchr";
+    fn copy(@ptr mut to: [u8], source: std.ffi.MutPtr<u8>, n: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "memcpy";
+}
+
+priv fn keep_deferred_read(n: u64) -> u8 needs { KeepProbe } {
+    let v: Vec<u8> = Vec.filled(n, 7u8)
+    defer std.mem.keep(v)
+    let Option.Some(at) = KeepProbe.find(v.view_of(), 7, std.ffi.CSize.from_u64(n)) else { return 0u8 }
+    let out: [u8; 8] = [0u8; 8]
+    let _ = KeepProbe.copy(mut out, at, std.ffi.CSize.from_u64(8u64))
+    out[0]
+}
+
+priv fn keep_after_read(n: u64) -> u8 needs { KeepProbe } {
+    let v: Vec<u8> = Vec.filled(n, 7u8)
+    let Option.Some(at) = KeepProbe.find(v.view_of(), 7, std.ffi.CSize.from_u64(n)) else { return 0u8 }
+    let out: [u8; 8] = [0u8; 8]
+    let _ = KeepProbe.copy(mut out, at, std.ffi.CSize.from_u64(8u64))
+    std.mem.keep(v)
+    out[0]
+}
+
+test "mem.keep holds a Vec past its last use, so C reads live bytes through an address it took earlier" {
+    provide { KeepProbe } {
+        assert keep_deferred_read(4096u64) == 7u8
+        assert keep_after_read(4096u64) == 7u8
+    }
+}
+
 test "std.mem.trim_heap executes cleanly before and after dropping multi-MiB heap buffers" {
     let before: bool = std.mem.trim_heap()
     let slabs: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(128u64)
