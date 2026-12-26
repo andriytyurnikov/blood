@@ -34,7 +34,9 @@ pub fn assign(env: Env, mut s: State, r: Request, place: std.meta.Expr, value: s
     let place_origin = ExpectOrigin.Place { site: site(value) }
     let place_ty: blood.TyId = match p { AssignTarget.Place { node } => node_ty(mut s, node)?, AssignTarget.Element { elem, .. } => elem }
     let place_open = ty_open(mut s, place_ty)
+    let first_use = s.b.uses.len()
     let n = expr(env, mut s, child_mode(r, value, Mode.Check { expected: place_ty, origin: place_origin }))?
+    assign_refuse_stale_update(env, s, r, place, value, p, first_use)?
     if place_open {
         if p is AssignTarget.Place { node } { let _ = elab_join_nodes(env, mut s, node, n, Rel.Write, place_origin, blood.Code.TypeMismatch)? }
     } else { let _ = elab_expect(env, mut s, n, place_ty, Rel.Write, place_origin, blood.Code.TypeMismatch)? }
@@ -49,6 +51,88 @@ pub fn assign(env: Env, mut s: State, r: Request, place: std.meta.Expr, value: s
         }
         AssignTarget.Element { buffer, at, .. } => v_intrinsic_vals(env, mut s, "buf_set", [buffer, at, n], [], unit, r.expr)?
     }
+}
+
+/// Refuses `p = p op rhs`, which is what `p op= rhs` means, when `rhs` takes `p` or a place that
+/// overlaps it as `mut`. The left operand is read before `rhs` runs, so storing the result would
+/// silently overwrite whatever the callee wrote to `p`. Disjoint fields stay allowed
+/// (`s.n += take(mut s.buf)`); two elements of one buffer count as overlapping.
+priv fn assign_refuse_stale_update(env: Env, s: State, r: Request, place: std.meta.Expr, value: std.meta.Expr, target: AssignTarget, first_use: u64) fails { blood.Rejected } {
+    let std.meta.ExprNode.Binary { lhs, .. } = env.d.exprs[value.id] else { return }
+    if !assign_same_place(env, place, lhs) { return }
+    let (holder, element) = match target { AssignTarget.Place { node } => (node, false), AssignTarget.Element { buffer, .. } => (buffer, true) }
+    let VShape.Place { local, path } = s.vals[holder.to_u64()].shape else { return }
+    for i in first_use..s.b.uses.len() {
+        let u = s.b.uses[i]
+        if !(u.how is blood.cfg.Use.Mut) { continue }
+        if assign_use_overlaps(s.b.g.place_view(u.place), local, path, element) {
+            fail reject(site(r.expr), blood.Code.LiveView, [blood.DiagArg.Word { text: "this assignment reads its place before the right side runs, and the right side takes that place as `mut`, so storing the result would overwrite what the call wrote: run the call first (`let n = f(mut x)`), then assign (`x += n`)" }])
+        }
+    }
+}
+
+/// Whether `a` and `b` name one place: one local or parameter, one field of one place, or the
+/// element one index picks in one buffer. A compound assignment's copy of its place shares the
+/// original's children, so equal ids settle it.
+priv fn assign_same_place(env: Env, a: std.meta.Expr, b: std.meta.Expr) -> bool {
+    let cur_a = a
+    let cur_b = b
+    loop (steps: u64 = 0u64) {
+        if cur_a.id == cur_b.id { break true }
+        if steps >= 32u64 { break false }
+        match (env.d.exprs[cur_a.id], env.d.exprs[cur_b.id]) {
+            (std.meta.ExprNode.Local { name: na }, std.meta.ExprNode.Local { name: nb }) => break na == nb
+            (std.meta.ExprNode.Param { index: ia }, std.meta.ExprNode.Param { index: ib }) => break ia == ib
+            (std.meta.ExprNode.Field { base: ba, field: fa }, std.meta.ExprNode.Field { base: bb, field: fb }) => {
+                if fa != fb { break false }
+                cur_a = ba
+                cur_b = bb
+                continue(steps + 1u64)
+            }
+            (std.meta.ExprNode.Index { base: ba, index: xa }, std.meta.ExprNode.Index { base: bb, index: xb }) => {
+                if !assign_same_index(env, xa, xb) { break false }
+                cur_a = ba
+                cur_b = bb
+                continue(steps + 1u64)
+            }
+            _ => break false,
+        }
+    }
+}
+
+/// Whether two index expressions surely pick one element: one expression, one name read twice, or
+/// one integer literal written twice.
+priv fn assign_same_index(env: Env, a: std.meta.Expr, b: std.meta.Expr) -> bool {
+    if a.id == b.id { return true }
+    match (env.d.exprs[a.id], env.d.exprs[b.id]) {
+        (std.meta.ExprNode.Local { name: na }, std.meta.ExprNode.Local { name: nb }) => na == nb
+        (std.meta.ExprNode.Param { index: ia }, std.meta.ExprNode.Param { index: ib }) => ia == ib
+        (std.meta.ExprNode.Lit { lit: la }, std.meta.ExprNode.Lit { lit: lb }) => match (la, lb) {
+            (std.meta.Literal.Int { high: ha, low: wa }, std.meta.Literal.Int { high: hb, low: wb }) => ha == hb && wa == wb
+            (std.meta.Literal.U64 { value: va }, std.meta.Literal.U64 { value: vb }) => va == vb
+            (std.meta.Literal.U32 { value: va }, std.meta.Literal.U32 { value: vb }) => va == vb
+            _ => false,
+        }
+        _ => false,
+    }
+}
+
+/// Whether a use's place and the assigned place (`path` below `local`, then one element when
+/// `element`) can share storage: one covers the other. Only two different fields are surely apart.
+priv fn assign_use_overlaps(used: blood.cfg.Place, local: u32, path: Vec<VStep>, element: bool) -> bool {
+    let blood.cfg.Root.Local { local: root } = used.root else { return false }
+    if blood.Ordinal.index(root) != local.to_u64() { return false }
+    let n = path.len() + (if element { 1u64 } else { 0u64 })
+    for i in 0..std.num.min<u64>(n, used.steps.len()) {
+        if i >= path.len() { return true }
+        match (path[i], used.steps[i]) {
+            (VStep.Field { index: a, .. }, blood.cfg.Step.Field { index: b }) => if a != b { return false }
+            (VStep.VariantField { variant: va, index: a, .. }, blood.cfg.Step.VariantField { variant: vb, index: b }) => if va == vb && a != b { return false } else if va != vb { return true }
+            (VStep.Index { .. }, blood.cfg.Step.Element { .. }) => ()
+            _ => return true,
+        }
+    }
+    true
 }
 
 @derive(Copy)
