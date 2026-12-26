@@ -184,6 +184,64 @@ priv struct LeafSelect {
     priv always_acyclic: Option<Set<blood.link.UnitId>> = .None
     /// Buckets that still select against the full `acyclic` set when `always_acyclic` is `Some`.
     priv inspect_buckets: Set<ShardBucket> = Set.new()
+    /// Under ThinLTO, buckets outside `inspect_buckets` also mirror
+    /// [[emit_direct_bucket_closure_leaf_ids]].
+    priv closure_leaves: bool = false
+}
+
+/// One ThinLTO bucket's closure-taking leaves beyond the `picked` ones: those its hot
+/// closure-handling members call, then those such leaves forward to, up to
+/// `DIRECT_SHARD_TIER1_MAX_DEPTH`, smallest first within the Tier-2 w-op budget. ThinLTO imports
+/// along call edges, so it brings every other leaf in itself, but never the closure body a member
+/// only names by address: that body inlines only where the leaf calling it is already in the
+/// member's module.
+priv fn emit_direct_bucket_closure_leaf_ids(
+    list: Vec<u64>, all: [DirectFnUnit], unit_by_id: Map<blood.link.UnitId, u64>, sel: LeafSelect, lab: LeafLabels,
+    held: Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>>, picked: Vec<blood.link.UnitId>,
+) -> Vec<blood.link.UnitId> {
+    let free = Set.with_capacity<blood.link.UnitId>(picked.len())
+    for id in picked { let _ = free.insert(id) }
+    let seen = Set.with_capacity<blood.link.UnitId>(list.len())
+    let next: Vec<blood.link.UnitId> = []
+    let shard_wops: u64 = 0
+    for at in list {
+        let _ = seen.insert(all[at].id)
+        if lab.cold[at] { continue }
+        shard_wops += sel.all_wops.get_cloned(all[at].id) ?? 0u64
+        if all[at].counted || !emit_direct_has_fn_type(all[at].unit.types) { continue }
+        match held {
+            .Some(by_unit) => {
+                if by_unit.get_view(all[at].id) is .Some(counts) {
+                    for (id, sites, _) in counts { if sites > 0 { next.push(id) } }
+                }
+            }
+            .None => { for r in all[at].refs { if r is .Some(blood.link.DefRef.Unit { id }) { next.push(id) } } }
+        }
+    }
+    let budget = LeafPoolBudget {
+        max_wops: emit_direct_wop_budget(shard_wops, DIRECT_SHARD_TIER2_FLOOR_WOPS, DIRECT_SHARD_TIER2_MAX_WOPS),
+    }
+    let out: Vec<blood.link.UnitId> = []
+    let depth: u64 = 1
+    while depth <= DIRECT_SHARD_TIER1_MAX_DEPTH && next.len() > 0 {
+        let pri: Vec<(u64, u64)> = []
+        for id in next {
+            if !sel.acyclic.contains(id) || !seen.insert(id) { continue }
+            let .Some(ri) = unit_by_id.get_cloned(id) else { continue }
+            if lab.cold[ri] || !emit_direct_has_fn_type(all[ri].unit.types) { continue }
+            pri.push((sel.all_wops.get_cloned(id) ?? 0u64, ri))
+        }
+        next = []
+        emit_direct_pri_sort(mut pri, all)
+        for (_key, ri) in pri {
+            let id = all[ri].id
+            // An already picked leaf costs nothing here, but what it forwards to still counts.
+            if !free.contains(id) && !emit_direct_admit_one(id, sel.meta, mut budget, mut out) { continue }
+            if sel.calls.get_view(id) is .Some(subs) { for sub in subs.view_of() { next.push(sub) } }
+        }
+        depth += 1
+    }
+    out
 }
 
 priv fn emit_direct_leaf_ids_range(
@@ -282,7 +340,8 @@ priv fn emit_direct_bucket_leaf_ids(
     emit_direct_bucket_leaf_ids_in(list, all, unit_by_id, sel, sel.acyclic, lab, rt_by_name, held)?
 }
 
-/// [[emit_direct_bucket_leaf_ids]] selecting against `sel.always_acyclic` for non-inspect buckets.
+/// [[emit_direct_bucket_leaf_ids]] selecting against `sel.always_acyclic` for non-inspect buckets,
+/// which under `sel.closure_leaves` also take [[emit_direct_bucket_closure_leaf_ids]].
 priv fn emit_direct_bucket_leaf_ids_for(
     bucket: ShardBucket, list: Vec<u64>, all: [DirectFnUnit],
     unit_by_id: Map<blood.link.UnitId, u64>, sel: LeafSelect, lab: LeafLabels,
@@ -290,7 +349,12 @@ priv fn emit_direct_bucket_leaf_ids_for(
     held: Option<Map<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>>,
 ) -> Vec<blood.link.UnitId> fails { EmitFault } {
     if sel.always_acyclic is .Some(ai) && !sel.inspect_buckets.contains(bucket) {
-        emit_direct_bucket_leaf_ids_in(list, all, unit_by_id, sel, ai, lab, rt_by_name, held)?
+        let out = emit_direct_bucket_leaf_ids_in(list, all, unit_by_id, sel, ai, lab, rt_by_name, held)?
+        if sel.closure_leaves {
+            let more = emit_direct_bucket_closure_leaf_ids(list, all, unit_by_id, sel, lab, held, out)
+            for id in more { out.push(id) }
+        }
+        out
     } else {
         emit_direct_bucket_leaf_ids(list, all, unit_by_id, sel, lab, rt_by_name, held)?
     }
