@@ -277,6 +277,7 @@ priv fn lint_core(
     let check_ambient = rule_on(allowed_mask, RuleId.AmbientLibc) && path_rule_enabled(RuleId.AmbientLibc, subject.path)
     let check_dead_arena = rule_on(allowed_mask, RuleId.DeadProvideArena)
     let check_unused_needs_on = rule_on(allowed_mask, RuleId.UnusedNeeds)
+    let check_dead_provide_on = rule_on(allowed_mask, RuleId.DeadProvide)
     let check_unused_fails_on = rule_on(allowed_mask, RuleId.UnusedFails)
     let check_unused_pure_on = rule_on(allowed_mask, RuleId.UnusedPureResult)
     let check_hash_mul = rule_on(allowed_mask, RuleId.UncheckedHashMul)
@@ -457,6 +458,9 @@ priv fn lint_core(
             }
             if check_unused_needs_on && is_fn && subject.sig is .Some(sig) {
                 check_unused_needs(subject, sig, checked, mut out)
+            }
+            if check_dead_provide_on {
+                check_dead_provide(subject, checked, has_synthetic, synthetic, mut out)
             }
             if check_unused_fails_on && is_fn {
                 check_unused_fails(subject, checked, mut out)

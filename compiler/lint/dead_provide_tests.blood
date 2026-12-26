@@ -1,0 +1,46 @@
+/// Tests for `dead_provide` (`rules/unused/provide.blood`): real checked snippets whose provided
+/// layers are used in the block, through a call, a closure or a wired layer, or not at all.
+namespace blood.lint;
+
+/// Items: 0 Tag, 1 Notes, 2 Outer, 3 Inner, 4 Desk, 5 Count, 6 Wrap, 7 use_tag, 8 run_u,
+/// 9 dead_closure, 10 dead_layer, 11 dead_pair, 12 dead_args, 13 dead_wrap, 14 half,
+/// 15 live_direct, 16 live_call, 17 live_closure, 18 live_wired, 19 live_args, 20 live_wrap.
+priv const DP_SRC: str = "namespace demo;\nservice Tag { fn label() -> u64 }\nservice Notes { fn go() -> u64 }\nlayer Outer: Tag { fn label() -> u64 { 1u64 } }\nlayer Inner: Tag { fn label() -> u64 { 2u64 } }\nlayer Desk: Notes needs { Tag } { fn go() -> u64 { Tag.label() } }\nlayer Count(n: u64): Tag { fn label() -> u64 { n } }\nlayer Wrap(n: u64): Tag needs { Tag } { fn label() -> u64 { Tag.label() + n } }\nfn use_tag() -> u64 needs { Tag } { Tag.label() }\nfn run_u(f: || -> u64) -> u64 { f() }\nfn dead_closure(body: || -> u64) -> u64 { provide { Inner } { body() } }\nfn dead_layer() -> u64 needs { Notes } { provide { Inner } { Notes.go() } }\nfn dead_pair() -> u64 { provide { Outer, Desk } { 3u64 } }\nfn dead_args(body: || -> u64) -> u64 { provide { Count(4u64) } { body() } }\nfn dead_wrap(body: || -> u64) -> u64 needs { Tag } { provide { Wrap(5u64) } { body() } }\nfn half() -> u64 { provide { Outer } { provide { Inner } { 1u64 } + Tag.label() } }\nfn live_direct() -> u64 { provide { Inner } { Tag.label() } }\nfn live_call() -> u64 { provide { Inner } { use_tag() } }\nfn live_closure() -> u64 { provide { Inner } { run_u(|| -> u64 { Tag.label() }) } }\nfn live_wired() -> u64 { provide { Outer, Desk } { Notes.go() } }\nfn live_args() -> u64 { provide { Count(4u64) } { Tag.label() } }\nfn live_wrap() -> u64 needs { Tag } { provide { Wrap(5u64) } { use_tag() } }\n"
+
+priv fn dp_count(target: u32, cfg: LintConfig) -> u64 fails { blood.Rejected, blood.Unsupported } {
+    LintReport.count_rule(lint_checked_snippet(DP_SRC, target, cfg)?, RuleId.DeadProvide)
+}
+
+test "lint DeadProvide: flags a provide around a closure or a layer made outside the block" {
+    let closure = lint_checked_snippet(DP_SRC, 9u32, LintConfig.empty())?
+    assert LintReport.count_rule(closure, RuleId.DeadProvide) == 1
+    assert (for f in closure.findings { if f.rule is RuleId.DeadProvide && !(f.severity.eq(Severity.Advice) && f.message.contains("Inner") && f.site is blood.Site.Expr) { break false } } else { true })
+    assert !LintReport.has_warnings(closure)
+    assert dp_count(10u32, LintConfig.empty())? == 1
+    assert dp_count(12u32, LintConfig.empty())? == 1
+    assert dp_count(13u32, LintConfig.empty())? == 1
+}
+
+test "lint DeadProvide: judges each layer of a provide, and each provide of a definition" {
+    // Neither `Outer` nor the `Desk` wired with it is reached.
+    assert dp_count(11u32, LintConfig.empty())? == 2
+    // The inner provide's `Inner` is dead while the outer provide's `Outer` is used.
+    let half = lint_checked_snippet(DP_SRC, 14u32, LintConfig.empty())?
+    assert LintReport.count_rule(half, RuleId.DeadProvide) == 1
+    assert (for f in half.findings { if f.rule is RuleId.DeadProvide && !f.message.contains("Inner") { break false } } else { true })
+}
+
+test "lint DeadProvide: a layer used by an op call, a call, a closure or a wired layer is clean" {
+    assert dp_count(15u32, LintConfig.empty())? == 0
+    assert dp_count(16u32, LintConfig.empty())? == 0
+    assert dp_count(17u32, LintConfig.empty())? == 0
+    assert dp_count(18u32, LintConfig.empty())? == 0
+    assert dp_count(19u32, LintConfig.empty())? == 0
+    assert dp_count(20u32, LintConfig.empty())? == 0
+}
+
+test "lint DeadProvide: allowing dead_provide in blood-lint.json silences it" {
+    assert RuleId.from_code("dead_provide") is Option.Some(r) && r.eq(RuleId.DeadProvide)
+    assert dp_count(9u32, LintConfig.with_allowed([RuleId.DeadProvide]))? == 0
+    assert dp_count(11u32, LintConfig.with_allowed([RuleId.DeadProvide]))? == 0
+}
