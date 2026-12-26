@@ -128,7 +128,7 @@ test "BorrowWalk and copy_resolve_consumer: SplicedCallSite places, captures, an
             blood.cfg.SplicedArg { binder: .View, temp: .Some(t_temp) },
             blood.cfg.SplicedArg { binder: .View, place: .Some(p_arg) },
         ],
-        captures: [blood.cfg.SplicedCapture { place: p_cap, facts: 0, row: 0 }],
+        captures: [blood.cfg.SplicedCapture { place: p_cap, facts: 0, row: 0, made: op0 }],
     })
 
     let bw = empty_borrow_walk()

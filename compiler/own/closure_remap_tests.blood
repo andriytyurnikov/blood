@@ -411,9 +411,11 @@ test "malformed nested closure and remap gaps keep offending site instead of Sit
     let cf_outer = span_cfg(4, .Some(10))
     let path0 = blood.push_id(mut cf_outer.paths, blood.cfg.Path { root: .Local(l0), steps: [], up: .None })
     let place0 = blood.push_id(mut cf_outer.places, blood.cfg.Place { root: .Local(l0), steps: [], ty: u64_ty, path: path0, up: .None })
+    let made = blood.cfg.cfg_append_op(mut cf_outer, .ScopeEnd { locals: [] }, .Some(10))
+    replace_entry_block(mut cf_outer, [made], .Unreachable, .Some(10))?
     cf_outer.spliced_calls.push(blood.cfg.SplicedCallSite {
-        span: .Some(63), callee: .Local(0),
-        captures: [blood.cfg.SplicedCapture { place: place0, facts: 0, row: 0 }],
+        entry: .Some(cf_outer.entry), span: .Some(63), callee: .Local(0),
+        captures: [blood.cfg.SplicedCapture { place: place0, facts: 0, row: 0, made }],
     })
     cf_outer.capture_facts.push(blood.cfg.CfgClosure { params: [], captures: [l0], ret: u64_ty, body: span_cfg(1, .None) })
     cf_outer.validate()?

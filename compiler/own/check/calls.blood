@@ -69,7 +69,7 @@ priv fn spliced_base(g: blood.cfg.Cfg, d: BodyDomains, a: blood.cfg.SplicedArg) 
 }
 
 /// Spliced call argument and capture rows populated unresolved first, then resolved in place by
-/// `check_spliced_call`. When `track_opaque` is set, `opaque_writes` collects the subset of writes
+/// `spliced_pairs_of`. When `track_opaque` is set, `opaque_writes` collects the subset of writes
 /// that may reach memory behind a handle (or come from an unsummarized call/capture); `all_opaque[i]`
 /// stays `true` only when every entry written to `writes[i]` was also recorded in `opaque_writes[i]`,
 /// in which case `opaque_writes[i]` is deliberately left unresolved and unread and callers must read
@@ -237,14 +237,18 @@ priv fn check_body_may_change(g: blood.cfg.Cfg, local: blood.LocalId) -> bool {
 /// literal lends every capture as a view (`BodyKind.Inline`) even where its body writes through
 /// it, so how it captured says nothing. `owner` and `self_row` identify the enclosing definition
 /// so `SelfRef`/`Member` crossing checks keep its `Sig.generics` and header instead of falling back.
-priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, flow: FlowResult, cur: StateCursor, sc: blood.cfg.SplicedCallSite, mut rows: SplicedRows) {
-    if sc.captures.len() == 0 { return }
+/// Returns what each capture's body loads itself (`FlowResult.param_loads`), a subset of its reads.
+priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, flow: FlowResult, cur: StateCursor, sc: blood.cfg.SplicedCallSite, mut rows: SplicedRows) -> Vec<Vec<OwnPathId>> {
+    let loads: Vec<Vec<OwnPathId>> = []
+    if sc.captures.len() == 0 { return loads }
     let known: Vec<bool> = Vec.filled(g.capture_facts.len(), false)
     let sigs: Vec<Option<blood.FactsSig>> = Vec.filled(g.capture_facts.len(), Option.None)
+    let sig_loads: Vec<Vec<Vec<blood.ParamPath>>> = Vec.filled(g.capture_facts.len(), [])
     let sig_opaque: Vec<bool> = if rows.track_opaque { Vec.filled(g.capture_facts.len(), false) } else { [] }
     for c in sc.captures {
         let base = flow_path(g, d, c.place)
         let rp: Vec<OwnPathId> = []
+        let lp: Vec<OwnPathId> = []
         let wp: Vec<OwnPathId> = []
         let owp: Vec<OwnPathId> = []
         let all_op = true
@@ -292,7 +296,9 @@ priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, 
                     seen_caps[r] = true
                 }
                 let facts: Option<blood.FactsSig> = try {
-                    Option.Some(sg_spliced_closure_sig_in(g, g.capture_facts[fi].clone(), owner, self_row, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, cap_modes.view_of())?)
+                    let (sig, body_loads) = sg_spliced_closure_sig_in(g, g.capture_facts[fi].clone(), owner, self_row, env, oracle.slot_sigs, oracle.self_sig, oracle.group_sigs, cap_modes.view_of())?
+                    sig_loads[fi] = body_loads
+                    Option.Some(sig)
                 } catch { blood.Unsupported => Option.None }
                 sigs[fi] = facts
                 if rows.track_opaque { sig_opaque[fi] = match sigs[fi] { Option.Some(s) => check_sig_has_opaque_write(s), Option.None => false } }
@@ -300,6 +306,7 @@ priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, 
             if sigs[fi] is Option.Some(s) {
                 let row = c.row.to_u64()
                 if row < s.reads.len() { for cp in s.reads[row] { rp.push(flow_extend_catch(d, base, cp.steps, 0)) } }
+                if row < sig_loads[fi].len() { for cp in sig_loads[fi][row] { lp.push(flow_extend_catch(d, base, cp.steps, 0)) } }
                 if row < s.changes.len() {
                     for cp in s.changes[row] {
                         let at = flow_extend_catch(d, base, cp.steps, 0)
@@ -315,6 +322,7 @@ priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, 
         }
         if !known_here {
             rp.push(base)
+            lp.push(base)
             if fi >= g.capture_facts.len() || check_capture_may_change(g.capture_facts[fi], c.row.to_u64()) {
                 for cp in mut_formal_changes(g, env, c.row.to_u64(), g.places.rows[blood.Ordinal.index(c.place)].ty) {
                     let at = flow_extend_catch(d, base, cp.steps, 0)
@@ -331,6 +339,20 @@ priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, 
             rows.opaque_writes.push(owp)
             rows.all_opaque.push(all_op)
         }
+        loads.push(lp)
+    }
+    loads
+}
+
+/// No rows yet, with room for the `n` captures and arguments of one spliced call.
+priv fn spliced_rows_new(flow: FlowResult, n: u64) -> SplicedRows {
+    let track_opaque = flow.has_opaque || flow.has_split_half
+    SplicedRows {
+        reads: Vec.with_capacity(n),
+        writes: Vec.with_capacity(n),
+        opaque_writes: if track_opaque { Vec.with_capacity(n) } else { [] },
+        all_opaque: if track_opaque { Vec.with_capacity(n) } else { [] },
+        track_opaque,
     }
 }
 
@@ -344,20 +366,42 @@ priv fn check_spliced_capture_rows(owner: blood.cfg.Cfg, self_row: Option<u32>, 
 /// callee writes it, though neither explicit argument names the other. A capture's body is not
 /// spliced apart from the call: its write lands in this graph, but the callee holds the argument
 /// alone for the whole body, so a disagreement is the same one a kept call refuses.
-priv fn check_spliced_call(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, mode: ModeResult, oracle: CalleeOracle, flow: FlowResult, cur: StateCursor, sc: blood.cfg.SplicedCallSite, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+/// `rows` holds the captures' rows (`check_spliced_capture_rows`); the arguments' are added here.
+priv fn check_spliced_call(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, oracle: CalleeOracle, flow: FlowResult, cur: StateCursor, sc: blood.cfg.SplicedCallSite, mut rows: SplicedRows, mut memo: Option<TypeMemo>, mut out: CheckResult) {
     let cc = sc.captures.len()
     let n = cc + sc.args.len()
-    if n < 2 { return }
-    let track_opaque = flow.has_opaque || flow.has_split_half
-    let rows = SplicedRows {
-        reads: Vec.with_capacity(n),
-        writes: Vec.with_capacity(n),
-        opaque_writes: if track_opaque { Vec.with_capacity(n) } else { [] },
-        all_opaque: if track_opaque { Vec.with_capacity(n) } else { [] },
-        track_opaque,
-    }
-    check_spliced_capture_rows(owner, self_row, g, env, d, mode, oracle, flow, cur, sc, mut rows)
     check_spliced_rows(g, env, d, oracle, sc, mut rows)
+    let pairs = spliced_pairs_of(g, env, d, flow, cur, mut rows, mut memo)
+    let site: blood.Site = match sc.span { Option.Some(value) => blood.Site.Expr { id: value }, Option.None => blood.Site.Whole }
+    for ai in 0..n {
+        for aj in (ai + 1)..n {
+            let alias = spliced_pairs_meet(pairs, d, flow, cur, rows, ai, aj)
+            if !alias && ai >= cc && sc.args[ai - cc].binder is blood.Binder.Mut && sc.args[aj - cc].binder is blood.Binder.Mut {
+                let a = spliced_base(g, d, sc.args[ai - cc]) ?? continue
+                let b = spliced_base(g, d, sc.args[aj - cc]) ?? continue
+                alias = check_mut_paths_overlap(g, env, d, flow, cur, a, b)
+            }
+            if !alias { continue }
+            out.diags.push(CheckDiag { code: if ai < cc { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site, why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
+            return
+        }
+    }
+}
+
+/// What two rows of one `SplicedRows` are compared by beyond their resolved paths: the copies of an
+/// opaque handle and the halves of a split slice they reach.
+priv struct SplicedPairs {
+    priv reads: Vec<Vec<OwnPathId>>
+    priv indirect_writes: Vec<Vec<OwnPathId>>
+    priv split_reads: Vec<Vec<SplitLender>>
+    priv split_writes: Vec<Vec<SplitLender>>
+    priv split_all_writes: Vec<Vec<OwnPathId>>
+}
+
+/// Resolves `rows` in place through the loans held at `cur`, returning their pair facts.
+priv fn spliced_pairs_of(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor, mut rows: SplicedRows, mut memo: Option<TypeMemo>) -> SplicedPairs {
+    let track_opaque = rows.track_opaque
+    let n = rows.reads.len()
     let write = ResolveAccess.Write { g, env }
     for i in 0..n {
         rows.reads[i] = check_resolved_paths_in(d, flow.loans, cur, rows.reads[i], .Read, mut memo)
@@ -372,54 +416,33 @@ priv fn check_spliced_call(owner: blood.cfg.Cfg, self_row: Option<u32>, g: blood
             )
         }
     }
-    let pair_reads: Vec<Vec<OwnPathId>> = []
-    let indirect_writes: Vec<Vec<OwnPathId>> = []
-    let split_reads: Vec<Vec<SplitLender>> = []
-    let split_writes: Vec<Vec<SplitLender>> = []
-    let split_all_writes: Vec<Vec<OwnPathId>> = []
-    if track_opaque {
-        for i in 0..n {
-            let pr = check_widen_open_paths(g, env, d, rows.reads[i], mut memo)
-            let ow = if rows.all_opaque[i] { rows.writes[i] } else { rows.opaque_writes[i] }
-            let pw = check_widen_open_paths(g, env, d, ow, mut memo)
-            let iw = check_indirect_writes(g, env, d, pw, mut memo)
-            pair_reads.push(pr)
-            indirect_writes.push(iw)
-            if flow.has_split_half {
-                split_reads.push(
-                    check_split_lender_paths(g, d, flow.loans, cur, pair_reads[i], false),
-                )
-                split_writes.push(
-                    check_split_lender_paths(g, d, flow.loans, cur, indirect_writes[i], true),
-                )
-                split_all_writes.push(check_widen_open_paths(g, env, d, rows.writes[i], mut memo))
-            }
+    let p = SplicedPairs { reads: [], indirect_writes: [], split_reads: [], split_writes: [], split_all_writes: [] }
+    if !track_opaque { return p }
+    for i in 0..n {
+        let pr = check_widen_open_paths(g, env, d, rows.reads[i], mut memo)
+        let ow = if rows.all_opaque[i] { rows.writes[i] } else { rows.opaque_writes[i] }
+        let pw = check_widen_open_paths(g, env, d, ow, mut memo)
+        let iw = check_indirect_writes(g, env, d, pw, mut memo)
+        p.reads.push(pr)
+        p.indirect_writes.push(iw)
+        if flow.has_split_half {
+            p.split_reads.push(check_split_lender_paths(g, d, flow.loans, cur, p.reads[i], false))
+            p.split_writes.push(check_split_lender_paths(g, d, flow.loans, cur, p.indirect_writes[i], true))
+            p.split_all_writes.push(check_widen_open_paths(g, env, d, rows.writes[i], mut memo))
         }
     }
-    let site: blood.Site = match sc.span { Option.Some(value) => blood.Site.Expr { id: value }, Option.None => blood.Site.Whole }
-    for ai in 0..n {
-        for aj in (ai + 1)..n {
-            let alias = check_call_aliases(d, rows.reads, rows.writes, ai, aj)
-            let rw = (rows.writes[ai].len() > 0 && (rows.reads[aj].len() > 0 || rows.writes[aj].len() > 0)) || (rows.writes[aj].len() > 0 && rows.reads[ai].len() > 0)
-            if !alias && flow.has_opaque && rw {
-                alias = check_opaque_rw_overlap(
-                    d, flow, cur, indirect_writes[ai], pair_reads[ai],
-                    indirect_writes[aj], pair_reads[aj],
-                )
-            }
-            if !alias && flow.has_split_half && rw {
-                alias = check_split_rw_overlap(d.tree, flow.loans, split_reads, split_writes, pair_reads, split_all_writes, ai, aj)
-            }
-            if !alias && ai >= cc && sc.args[ai - cc].binder is blood.Binder.Mut && sc.args[aj - cc].binder is blood.Binder.Mut {
-                let a = spliced_base(g, d, sc.args[ai - cc]) ?? continue
-                let b = spliced_base(g, d, sc.args[aj - cc]) ?? continue
-                alias = check_mut_paths_overlap(g, env, d, flow, cur, a, b)
-            }
-            if !alias { continue }
-            out.diags.push(CheckDiag { code: if ai < cc { blood.Code.CallAliases } else { blood.Code.AliasedCallArguments }, site, why: Why.Args { first: ai.to_u32(), second: aj.to_u32() } })
-            return
-        }
-    }
+    p
+}
+
+/// Whether one of resolved rows `ai` and `aj` writes storage the other reads or writes.
+priv fn spliced_pairs_meet(p: SplicedPairs, d: BodyDomains, flow: FlowResult, cur: StateCursor, rows: SplicedRows, ai: u64, aj: u64) -> bool {
+    if check_call_aliases(d, rows.reads, rows.writes, ai, aj) { return true }
+    let rw = (rows.writes[ai].len() > 0 && (rows.reads[aj].len() > 0 || rows.writes[aj].len() > 0)) || (rows.writes[aj].len() > 0 && rows.reads[ai].len() > 0)
+    if !rw { return false }
+    if flow.has_opaque && check_opaque_rw_overlap(
+        d, flow, cur, p.indirect_writes[ai], p.reads[ai], p.indirect_writes[aj], p.reads[aj],
+    ) { return true }
+    flow.has_split_half && check_split_rw_overlap(d.tree, flow.loans, p.split_reads, p.split_writes, p.reads, p.split_all_writes, ai, aj)
 }
 
 priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actuals: Vec<blood.cfg.Arg>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
@@ -575,7 +598,7 @@ priv fn check_call(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId, actu
         }
         for path in writes[ai] {
             let before = out.diags.len()
-            check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site, refill: Option<blood.cfg.PlaceId>.None }, also.clone(), mut out)
+            check_store(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site, refill: Option<blood.cfg.PlaceId>.None }, also.clone(), mut memo, mut out)
             if has_deferred_mut && out.diags.len() == before { check_deferred_mut_siblings(ctx, cur, id, capture_count, args, ai, path, site, also, mut out) }
         }
         for path in reads[ai] {

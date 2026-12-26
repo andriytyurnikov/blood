@@ -55,6 +55,24 @@ priv fn flow_summarized_arg(g: blood.cfg.Cfg, mode: ModeResult, oracle: CalleeOr
         _ => false
     }
 }
+/// What the call a view is lent to reads of it, or empty where no summary says. The argument must
+/// be `transient`: a result or an escape that keeps the view is read later, by nobody named here.
+priv fn flow_callee_reads(g: blood.cfg.Cfg, mode: ModeResult, oracle: CalleeOracle, operand: blood.cfg.Operand) -> Vec<blood.ParamPath> {
+    let blood.cfg.Operand.Site { site } = operand else { return [] }
+    let si = blood.Ordinal.index(site)
+    if si >= mode.rpo.use_consumer.len() || !(g.use_site(site).how is blood.cfg.Use.View) { return [] }
+    let oi = blood.Ordinal.index(mode.rpo.use_consumer[si])
+    let blood.cfg.Op.Call { args: written } = g.ops.rows[oi] else { return [] }
+    let row = oracle_sig_idx(oracle, oi)
+    if row == std.u32.MAX { return [] }
+    let sig = oracle.summaries[row.to_u64()]
+    let args = oracle_call_args(oracle, oi, written)
+    for i in 0..args.len() {
+        if !(args[i] is blood.cfg.Arg.Site { site: s } && s == site) { continue }
+        return if i < sig.reads.len() && sig.transient.contains(i.to_u32()) { sig.reads[i].clone() } else { [] }
+    }
+    []
+}
 priv const FLOW_PATH_INDEX_MIN: u64 = 16
 
 /// Per-parameter `ParamPath` rows preserving insertion order.

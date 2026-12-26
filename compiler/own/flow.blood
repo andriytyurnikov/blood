@@ -332,6 +332,9 @@ pub struct FlowResult {
     param_ref_written: Vec<bool>
     param_reads: Vec<Vec<blood.ParamPath>>
     param_changes: Vec<Vec<blood.ParamPath>>
+    /// `param_reads` of a block literal's kept body (`LoanTable.spliced_captures`), less the places
+    /// it lends to a call beyond what that call reads. Empty for any other body.
+    param_loads: Vec<Vec<blood.ParamPath>> = []
     /// Each parameter whose `CopiedStrParam` taint was stored where no slot tracks it: kept.
     copy_lost: Vec<bool> = []
     /// Whether handle copies can share an allocation id (`flow_opaque_loan`).
@@ -670,7 +673,7 @@ priv fn solve_flow_spliced(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomai
         }
     }
     let rec = flow_collect_effects(ctx, loans, slabs, w, spliced_caps, move cur)?
-    let FlowCollected { store_actions, maybe_stores, refill_ops, take_elem_ops, param_reads, param_changes, lost, behind_slots } = move rec
+    let FlowCollected { store_actions, maybe_stores, refill_ops, take_elem_ops, param_reads, param_changes, param_loads, lost, behind_slots } = move rec
     let param_ref_written = Vec.filled(g.header.param_count.to_u64(), false)
     let copy_lost = Vec.filled(g.header.param_count.to_u64(), false)
     for li in 0..loans.metas.len() {
@@ -692,7 +695,7 @@ priv fn solve_flow_spliced(g: blood.cfg.Cfg, env: blood.Sigs, domains: BodyDomai
     }
     let has_opaque = for li in 0..loans.metas.len() { if flow_opaque_loan(domains, loans, li) { break true } } else { false }
     let has_split_half = for li in 0..loans.metas.len() { if loans.metas[li].source is LoanSource.SplitHalf { break true } } else { false }
-    FlowResult { loans, slabs, store_actions, maybe_stores, refill_ops, take_elem_ops, param_ref_written, param_reads, param_changes, copy_lost, has_opaque, has_split_half, behind_slots }
+    FlowResult { loans, slabs, store_actions, maybe_stores, refill_ops, take_elem_ops, param_ref_written, param_reads, param_changes, param_loads, copy_lost, has_opaque, has_split_half, behind_slots }
 }
 
 /// Read-only inputs shared across `solve_flow` phase helpers.
@@ -713,6 +716,7 @@ priv struct FlowCollected {
     priv take_elem_ops: Set<blood.cfg.OpId>
     priv param_reads: Vec<Vec<blood.ParamPath>>
     priv param_changes: Vec<Vec<blood.ParamPath>>
+    priv param_loads: Vec<Vec<blood.ParamPath>>
     priv lost: Vec<u64>
     priv behind_slots: Vec<bool>
 }
@@ -826,6 +830,7 @@ priv fn flow_collect_effects(ctx: FlowSolveCtx, loans: LoanTable, slabs: FlowSla
     let take_elem_ops: Set<blood.cfg.OpId> = Set.new()
     let param_reads: FlowParamRows = flow_param_rows_new(ctx.g.header.param_count.to_u64())
     let param_changes: FlowParamRows = flow_param_rows_new(ctx.g.header.param_count.to_u64())
+    let param_loads: FlowParamRows = flow_param_rows_new(if loans.spliced_captures > 0u32 { ctx.g.header.param_count.to_u64() } else { 0 })
     let call_writes = FlowCallWriteCache { done: Map.new(), open: Map.new() }
     let spliced_viewed: Vec<bool> = if loans.spliced_captures > 0u32 { mode_viewed_temps(ctx.g) } else { [] }
     let spliced_want: Vec<bool> = if loans.spliced_captures > 0u32 { mode_spliced_want_own(ctx.g, ctx.mode.rpo) } else { [] }
@@ -845,6 +850,7 @@ priv fn flow_collect_effects(ctx: FlowSolveCtx, loans: LoanTable, slabs: FlowSla
                 if refill { let _ = refill_ops.insert(id) }
             }
             flow_record_op_touches(ctx, loans, cur, id, oi, spliced_viewed, spliced_want, spliced_caps, mut take_elem_ops, mut param_reads, mut param_changes)?
+            if loans.spliced_captures > 0u32 { flow_record_loads(ctx, oi, mut param_loads) }
             if ctx.g.ops.rows[oi] is blood.cfg.Op.Call { args, .. } {
                 flow_record_call_effects(ctx, loans, cur, id, oi, oracle_call_args(ctx.oracle, oi, args), mut call_writes, mut param_reads, mut param_changes)?
             } else if ctx.g.ops.rows[oi] is blood.cfg.Op.Intrinsic { args, .. } {
@@ -868,7 +874,7 @@ priv fn flow_collect_effects(ctx: FlowSolveCtx, loans: LoanTable, slabs: FlowSla
         }
         for k in 0..cur.origins.lost.len() { if k < w { lost[k] = lost[k] | cur.origins.lost[k] } }
     }
-    FlowCollected { store_actions, maybe_stores, refill_ops, take_elem_ops, param_reads: move param_reads.rows, param_changes: move param_changes.rows, lost, behind_slots: move cur.origins.behind_slots }
+    FlowCollected { store_actions, maybe_stores, refill_ops, take_elem_ops, param_reads: move param_reads.rows, param_changes: move param_changes.rows, param_loads: move param_loads.rows, lost, behind_slots: move cur.origins.behind_slots }
 }
 
 /// Whether `path`'s live origins (walking `parents` and parentless non-entry lenders) can reach a
@@ -1002,6 +1008,23 @@ priv fn flow_record_op_touches(ctx: FlowSolveCtx, loans: LoanTable, cur: StateCu
             // place a write reaches through its `mut` loans is what the summary names.
             if touch.access is blood.cfg.Access.Fill || held_mut || spliced_take { flow_note_write_into(ctx.g, ctx.env, ctx.domains, loans, cur, oi.to_u32(), value, [], held_mut, mut param_changes)? }
         }
+    }
+}
+
+/// Records what op `oi` loads itself: each place it touches, or where it lends one to a call that
+/// keeps no view of it, the paths that callee's summary reads.
+priv fn flow_record_loads(ctx: FlowSolveCtx, oi: u64, mut param_loads: FlowParamRows) {
+    if ctx.g.ops.rows[oi] is blood.cfg.Op.SpliceMut { return }
+    for ti in ctx.domains.op_touch_off[oi].to_u64()..ctx.domains.op_touch_off[oi + 1].to_u64() {
+        let operand = ctx.domains.op_touches[ti].operand
+        let path = match operand {
+            blood.cfg.Operand.Site { site } => flow_path(ctx.g, ctx.domains, ctx.g.use_site(site).place)
+            blood.cfg.Operand.Place { place } => flow_path(ctx.g, ctx.domains, place)
+            _ => continue
+        }
+        let read = flow_callee_reads(ctx.g, ctx.mode, ctx.oracle, operand)
+        if read.len() == 0 { flow_note_path_into(ctx.g, ctx.domains, path, mut param_loads) }
+        for cp in read { flow_note_path_into(ctx.g, ctx.domains, flow_extend(ctx.domains, path, cp.steps) ?? path, mut param_loads) }
     }
 }
 

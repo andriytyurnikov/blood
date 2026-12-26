@@ -131,13 +131,19 @@ priv fn check_body_rules_with(root: blood.cfg.Cfg, g: blood.cfg.Cfg, self_row: O
     // Per-body TypeMemo scoped strictly to this (g, env); nested closure bodies create their own.
     let memo: Option<TypeMemo> = .None
     let cur = flow_cursor(g, domains, flow.slabs, g.entry)
-    let ctx = CheckBodyCtx { g, env, domains, mode, flow, live, oracle }
     // Resolve each frame with the loans reaching the copied callee, before its first op.
     // A pair conflict takes precedence over a live-view error on either individual use.
+    let lent = lent_none()
     for sc in g.spliced_calls {
+        let n = sc.captures.len() + sc.args.len()
+        if n < 2 { continue }
         flow_load_cursor(mut cur, flow.slabs, sc.entry ?? g.entry)
-        check_spliced_call(root, self_row, g, env, domains, mode, oracle, flow, cur, sc, mut memo, mut out)
+        let rows = spliced_rows_new(flow, n)
+        let loads = check_spliced_capture_rows(root, self_row, g, env, domains, mode, oracle, flow, cur, sc, mut rows)
+        if sc.captures.len() != 0 { lent_add_call(mut lent, g, env, domains, flow, mode.rpo, cur, sc, rows, loads, mut memo)? }
+        check_spliced_call(g, env, domains, oracle, flow, cur, sc, mut rows, mut memo, mut out)
     }
+    let ctx = CheckBodyCtx { g, env, domains, mode, flow, live, oracle, lent }
     let has_sf = live_has_scope_frames(g, domains)
     let frame_can_exit: Vec<bool> = if has_sf { live_can_exit_blocks(g, mode) } else { [] }
     let has_sf_param = has_sf && live_has_scope_frame_param(g, domains)
@@ -227,6 +233,7 @@ priv struct CheckBodyCtx {
     priv flow: view FlowResult
     priv live: view LiveResult
     priv oracle: view CalleeOracle
+    priv lent: view LentCaptures
 }
 
 @derive(Copy)
@@ -268,7 +275,7 @@ priv fn check_buf_take_overwrite(ctx: CheckBodyCtx, cur: StateCursor, id: blood.
 /// places in `bind_places` on the first `Op.Bind`.
 priv fn check_op_rules(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, mut bind_places: Vec<Option<blood.cfg.PlaceId>>, cur: StateCursor, id: blood.cfg.OpId, oi: u64, mut memo: Option<TypeMemo>, mut out: CheckResult) fails { blood.Unsupported } {
     match ctx.g.ops.rows[oi] {
-        blood.cfg.Op.Fill { dst, src } => check_fill_op(ctx, in_place_borrow, cur, id, dst, src, mut out)?
+        blood.cfg.Op.Fill { dst, src } => check_fill_op(ctx, in_place_borrow, cur, id, dst, src, mut memo, mut out)?
         blood.cfg.Op.Bind { local } => {
             // A pattern binder is a store, too: on a back edge its slot may still be lent.
             if bind_places.len() == 0 {
@@ -284,7 +291,7 @@ priv fn check_op_rules(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, mut bind_p
             }
             let path = flow_root(ctx.domains, blood.cfg.Root.Local { local }) ?? fail mode_bad(own_point_site(ctx.g, .BeforeOp { op: id }))
             check_buf_take_overwrite(ctx, cur, id, path)?
-            check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option.None, refill: bind_places[blood.Ordinal.index(local)] }, [], mut out)
+            check_store(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option.None, refill: bind_places[blood.Ordinal.index(local)] }, [], mut memo, mut out)
         }
         blood.cfg.Op.Call { args } | blood.cfg.Op.Intrinsic { args } => check_call_or_intrinsic_op(ctx, cur, id, oi, args, mut memo, mut out)
         blood.cfg.Op.Leave { arena } => {
@@ -316,7 +323,7 @@ priv fn check_op_rules(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, mut bind_p
 
 /// Checks an `Op.Fill` store into `dst` from `src`: ownership, write authority, variant arm,
 /// moved parent, exclusivity, live-linear overwrite, and sibling closure aliasing.
-priv fn check_fill_op(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.PlaceId, src: blood.cfg.TempId, mut out: CheckResult) fails { blood.Unsupported } {
+priv fn check_fill_op(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, cur: StateCursor, id: blood.cfg.OpId, dst: blood.cfg.PlaceId, src: blood.cfg.TempId, mut memo: Option<TypeMemo>, mut out: CheckResult) fails { blood.Unsupported } {
     let dpi = blood.Ordinal.index(dst)
     let has_steps = ctx.g.places.rows[dpi].steps.len() > 0
     let is_mut_param = !has_steps && ctx.g.places.rows[dpi].root is .Local(local)
@@ -344,7 +351,7 @@ priv fn check_fill_op(ctx: CheckBodyCtx, in_place_borrow: Vec<bool>, cur: StateC
     }
     let parent_moved = has_steps && check_parent_moved(ctx.g, ctx.domains, cur, flow_union_fill_whole(ctx.domains, path) ?? path)
     if parent_moved { out.diags.push(CheckDiag { code: blood.Code.UseAfterMove, site: ctx.g.op_site(id), why: check_moved(ctx.g, ctx.env, ctx.domains, ctx.mode, cur, path, id) }) }
-    check_exclusive(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option<blood.cfg.UseId>.None, refill: Option.Some(dst) }, [], mut out)
+    check_store(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option<blood.cfg.UseId>.None, refill: Option.Some(dst) }, [], mut memo, mut out)
     let action = ctx.flow.store_actions.get(id) ?? blood.cfg.StoreAction.IntoEmpty
     let target_lin = ctx.domains.type_own[blood.Ordinal.index(ctx.g.places.rows[dpi].ty)].linear
         || (dpi < ctx.domains.place_crossed_target.len() && ctx.domains.place_crossed_target[dpi] is CrossedTarget.Linear)
@@ -600,6 +607,8 @@ priv fn check_closure_op(ctx: CheckBodyCtx, cur: StateCursor, id: blood.cfg.OpId
         let write = ResolveAccess.Write { g: ctx.g, env: ctx.env }
         for path in check_resolved_paths_in(ctx.domains, ctx.flow.loans, cur, wp, write, mut memo) {
             check_call_authority(ctx.g, ctx.env, ctx.domains, ctx.mode, ctx.flow, cur, id, .Site(site), path, mut memo, mut out)
+            // `check_use` judged the capture itself; what its body changes is a store too.
+            check_lent_store(ctx, cur, ExclusiveCheck { id, path, exclusive: true, site: Option.Some(site), refill: Option.None }, mut memo, mut out)
         }
     }
 }

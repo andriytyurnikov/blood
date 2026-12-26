@@ -116,6 +116,7 @@ pub enum Op {
     /// A lexical scope's end: `locals` stop owning storage here. It emits no code and touches no
     /// place; the ownership pass reads it as the point a view of one of `locals` may no longer be
     /// held (`blood.Code.ViewEscapes`), since the storage it reads is freed at this scope's exit.
+    /// With no `locals` it ends nothing and only keeps a position (`SplicedCapture.made`).
     ScopeEnd { @blood.cfg.MapIds(scope: true) locals: Vec<blood.LocalId> }
     /// A spliced call or exclusive `for` turn still borrows this place at activation, even if its
     /// body never reads it. Like ScopeEnd this is an ownership marker with no runtime instruction.
@@ -218,12 +219,14 @@ pub struct SplicedArg {
 /// graph: capture `row` of its body (`facts`) is read at `place`, extended by the paths that body
 /// reads or changes there (a capture is the closure's own first parameter). No binder is kept:
 /// `facts` carries the literal's `capture_modes`, and the body's facts say which paths it reads or
-/// writes.
+/// writes. `made` is the empty `Op.ScopeEnd` left where the literal stood: `place` is lent from there
+/// to the call's entry, so a later argument may not write it.
 @derive(Eq, Copy)
 pub struct SplicedCapture {
     place: PlaceId
     facts: u32
     row: u32
+    made: OpId
 }
 
 /// A call whose callee was `@inline`-spliced into this graph, recorded at expansion: the call frame
