@@ -571,7 +571,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
                 let p = pat_scope(mut s, plan, blood.Binder.Move)
                 if borrow || has_col_borrow { pat_downgrade_borrowed_linear_views(env, mut s, plan, borrow, mut p.bindings, at)? }
                 // Judged before the arm is written, so a `match` in it over a binding knows what the binding owns.
-                let binds: Vec<MatchCopyBind> = if has_view { match_pat_judge_in(env, mut s, r, scrutinee, t, plan, p.bindings, marks, subject.columns)? } else { [] }
+                let binds: Vec<MatchCopyBind> = if has_view { match_pat_judge_in(env, mut s, r, scrutinee, t, plan, p.bindings, marks, subject.columns, .None)? } else { [] }
                 let scope = pat_bind_scope(r.scope, p.bindings)
                 // Each arm is written into blocks of its own: its guard's, then its body's.
                 let block = s.b.new_block()
@@ -688,6 +688,7 @@ pub fn match_expr(env: Env, mut s: State, r: Request) -> u32 fails { blood.Rejec
 
 priv const MATCH_COPY_MUT_MSG: str = "pattern binding in `match` holds a copy of the scrutinee, so mutating it in place does not update the matched value — bind an explicit local copy (`let x = binding`), `match move` the scrutinee, or reconstruct and assign back to the scrutinee"
 priv const IS_COPY_MUT_MSG: str = "pattern binding in `is` holds a copy of the scrutinee, so mutating it in place does not update the tested value — bind an explicit local copy (`let x = binding`) and assign it back where it belongs"
+priv const LET_COPY_MUT_MSG: str = "pattern binding in `let ... else` holds a copy of the value it was matched from, and nothing reads the copy after this change, so the change is lost — assign it back where it belongs (`place = .Some(move binding)`), or take the value out first with `std.mem.replace`"
 
 /// Whether a match scrutinee is a `move` (or a non-empty tuple of them), or with `fresh` a fresh
 /// value (`move`, a fresh tuple item, or `pat_fresh`).
@@ -707,27 +708,37 @@ priv fn match_scrutinee_raw(
 /// A `match` over a view whose arm bindings are detached copies, waiting for its arms' dots, calls
 /// and local types to settle (match_copy_drain). `body` is the body its arms were written into,
 /// `base_block` its first arm's block and `join_block` where the arms meet. An `if` or boolean
-/// `is` test is one arm, its matching side (`from`).
+/// `is` test is one arm, its matching side, and a `let ... else` one too, the rest of its block
+/// (`from`).
 pub struct MatchCopyCheck { pub body: u32, pub base_block: u64, pub join_block: Option<blood.cfg.BlockId>, pub at: blood.Site, pub from: MatchCopyFrom = MatchCopyFrom.Match, pub arms: Vec<MatchCopyArm> }
 /// What made a detached-copy check's bindings: its message names it.
 @derive(Copy)
-pub enum MatchCopyFrom { Match, Is }
+pub enum MatchCopyFrom { Match, Is, LetElse }
 /// One arm: its body's block, the defer templates it opened, and the bindings to watch.
 pub struct MatchCopyArm { pub block: blood.cfg.BlockId, pub defer_start: u64, pub defer_end: u64, pub body_site: blood.Site, pub binds: Vec<MatchCopyBind> }
 /// A binding and whether the part of the scrutinee it reads is owned: an owned non-bits payload is
 /// the binding's own, so mutating it in place is no detached copy. An owned part read from a local
 /// or parameter is the binding's only once the match consumes it: `sources` are those, each checked
-/// dead past the match (match_sources_dead).
-pub struct MatchCopyBind { pub local: u32, pub owned: bool, pub sources: Vec<MatchCopySource> = [] }
+/// dead past the match (match_sources_dead). `lost` is what a `let ... else` binding is judged by.
+pub struct MatchCopyBind { pub local: u32, pub owned: bool, pub sources: Vec<MatchCopySource> = [], pub lost: MatchWriteLost = .Never }
+/// When the place a binding was read from misses a write to its detached copy: `Never` when this body
+/// cannot update that place (a read parameter, a read-only loop item) or there is none (a call's
+/// result, a `move`d value), `While` any of these locals is still used, and `Always` when a caller,
+/// another body or a later turn of a loop sees it.
+pub enum MatchWriteLost { Never, While { sources: Vec<MatchCopySource> }, Always }
 /// A local or parameter a binding's owned part is read from: its staging read ends at op
 /// `op_after` in block `block` of the match's body (`live`: the builder was not dead there), and
 /// `defers` are the defer templates open over it there, and `scopes` the frames of the task scopes
-/// open around the match (conc_scope_frames).
-pub struct MatchCopySource { pub local: u32, pub op_after: u64, pub block: u64, pub live: bool, pub defers: Vec<u64> = [], pub scopes: Vec<u32> = [] }
+/// open around the match (conc_scope_frames). `part` is the path of fields read, when only it
+/// matters.
+pub struct MatchCopySource { pub local: u32, pub op_after: u64, pub block: u64, pub live: bool, pub defers: Vec<u64> = [], pub scopes: Vec<u32> = [], pub part: Vec<u32> = [] }
 /// Where one scrutinee holder's staging read ends: its body's op count and the block it was
 /// written in (`live`: the builder was not dead there).
 @derive(Copy)
 pub struct MatchStageMark { pub ops: u64, pub block: u64, pub live: bool }
+/// Where a destructuring `let`'s matching side starts, and the path of fields (`part`) of local or
+/// parameter `local` it matched, when it matched a place.
+pub struct MatchLetSide { pub mark: MatchStageMark, pub local: Option<u32> = .None, pub part: Vec<u32> = [] }
 
 /// Where the builder stands now, as the end of a staging read.
 priv fn match_stage_mark(s: State) -> MatchStageMark {
@@ -741,6 +752,10 @@ priv fn match_stage_mark(s: State) -> MatchStageMark {
 /// owned part (from `sources` when that is a local or parameter: it, and the sources a pattern
 /// binding it names hinges on).
 priv struct MatchRowSource { priv is_move: bool, priv owned: bool, priv sources: Vec<MatchCopySource> = [] }
+/// The scrutinee operand a slot place starts in: the expression, its type, how many of the place's
+/// steps opened tuple literals to reach it, and which staging mark is its own.
+@derive(Copy)
+priv struct MatchOperand { priv e: std.meta.Expr, priv t: blood.TyId, priv depth: u64, priv holder: u64 }
 /// A tuple literal's item that path step `step` opens: the item, its type and its index.
 @derive(Copy)
 priv struct MatchTupleItem { priv e: std.meta.Expr, priv t: blood.TyId, priv index: u64 }
@@ -765,34 +780,41 @@ priv fn match_ty_is_view(types: blood.Types, t: blood.TyId) -> bool {
     blood.Ordinal.index(t) < types.nodes.len() && types.nodes[blood.Ordinal.index(t)] is blood.TyNode.View
 }
 
-/// What slot place `place` reads: the scrutinee operand it starts in (peeling nested tuple
-/// literals), judged move or owned. A `[...]` item is extracted by borrow into a local of its own,
-/// and a path through a `view` reads shared memory: neither is the binding's own.
+/// The operand slot place `place` starts in, peeling nested tuple literals. A `[...]` item is
+/// extracted by borrow into a local of its own, so it starts in none.
+priv fn match_operand(d: blood.Def, scrutinee: std.meta.Expr, t: blood.TyId, place: PatPlace, columns: Vec<PatColumn>) -> Option<MatchOperand> {
+    if place.local is Option.Some { return .None }
+    let holder: u64 = if columns.len() != 0 { pat_find_col(columns, place.path, false) ?? return .None } else { 0 }
+    let from = MatchOperand { e: scrutinee, t, depth: 0, holder }
+    while from.depth < place.path.len() {
+        let .Some(it) = match_tuple_item(d, from.e, place.path[from.depth]) else { break }
+        if columns.len() == 0 && from.depth == 0 { from.holder = it.index }
+        from.e = it.e
+        from.t = it.t
+        from.depth += 1
+    }
+    .Some(from)
+}
+
+/// Whether slot place `place` reads through a `view` from operand `from` on: shared memory, which
+/// is not the binding's own.
+priv fn match_through_view(types: blood.Types, from: MatchOperand, place: PatPlace) -> bool {
+    if match_ty_is_view(types, from.t) { return true }
+    if place.path.len() > from.depth + 1 {
+        for k in from.depth..(place.path.len() - 1) {
+            if match_ty_is_view(types, match_step_ty(place.path[k])) { return true }
+        }
+    }
+    false
+}
+
+/// What slot place `place` reads: the scrutinee operand it starts in (match_operand), judged move
+/// or owned.
 priv fn match_row_source(env: Env, s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, place: PatPlace, marks: Vec<MatchStageMark>, columns: Vec<PatColumn>) -> MatchRowSource fails { blood.Rejected, blood.Unsupported } {
     let none = MatchRowSource { is_move: false, owned: false }
-    if place.local is Option.Some { return none }
-    let from = scrutinee
-    let from_ty = t
-    let depth: u64 = 0
-    let holder: u64 = if columns.len() != 0 { pat_find_col(columns, place.path, false) ?? return none } else { 0 }
-    let peeling = true
-    while peeling && depth < place.path.len() {
-        match match_tuple_item(env.d, from, place.path[depth]) {
-            .Some(it) => {
-                if columns.len() == 0 && depth == 0 { holder = it.index }
-                from = it.e
-                from_ty = it.t
-                depth += 1
-            },
-            .None => peeling = false,
-        }
-    }
-    if match_ty_is_view(s.b.g.types, from_ty) { return none }
-    if place.path.len() > depth + 1 {
-        for k in depth..(place.path.len() - 1) {
-            if match_ty_is_view(s.b.g.types, match_step_ty(place.path[k])) { return none }
-        }
-    }
+    let .Some(operand) = match_operand(env.d, scrutinee, t, place, columns) else { return none }
+    if match_through_view(s.b.g.types, operand, place) { return none }
+    let from = operand.e
     if match_scrutinee_raw(env.d, env.sigs, from, false) {
         return MatchRowSource { is_move: true, owned: true }
     }
@@ -805,26 +827,8 @@ priv fn match_row_source(env: Env, s: State, r: Request, scrutinee: std.meta.Exp
         std.meta.ExprNode.Local { name } => binding(r.scope, name, site(from))?.local,
         _ => return none,
     }
-    // A defer, an enclosing loop or another body may read the source after this match: it is
-    // only consumed here when it is this body's own and declared inside every loop around the match.
-    if s.in_defer { return none }
-    let lidx = src.to_u64()
-    let lid: blood.LocalId = blood.Ordinal.of(lidx)
-    if s.cur != 0 && s.cur.to_u64() < s.bodies.len() {
-        if lidx < s.bodies[s.cur.to_u64()].boundary || s.bodies[s.cur.to_u64()].outer.contains(lid) { return none }
-    }
-    let scope_at: u64 = 0
-    for k in 0..s.b.unwinds.len() {
-        if (s.b.unwinds[k] is UnwindItem.Scope { locals } && locals.contains(lid)) { scope_at = k + 1 }
-    }
-    let defers: Vec<u64> = []
-    for k in scope_at..s.b.unwinds.len() {
-        match s.b.unwinds[k] {
-            UnwindItem.Loop { .. } => return none,
-            UnwindItem.Defer { id } => defers.push(id.raw.to_u64()),
-            _ => (),
-        }
-    }
+    let mark = if marks.len() > 1 && operand.holder < marks.len() { marks[operand.holder] } else { marks[0] }
+    let .Some(own) = match_local_source(s, r, src, mark) else { return none }
     // A binding an earlier pattern over a view made owns only what match_pat_judge found it owns.
     let sources: Vec<MatchCopySource> = []
     for pb in s.match_pat_binds {
@@ -833,9 +837,69 @@ priv fn match_row_source(env: Env, s: State, r: Request, scrutinee: std.meta.Exp
             sources.append_cloned(pb.sources)
         }
     }
-    let mark = if marks.len() > 1 && holder < marks.len() { marks[holder] } else { marks[0] }
-    sources.push(MatchCopySource { local: src, op_after: mark.ops, block: mark.block, live: mark.live, defers, scopes: conc_scope_frames(r.scope) })
+    sources.push(own)
     MatchRowSource { is_move: false, owned: true, sources }
+}
+
+/// Local or parameter `src` as a source whose staging read ends at `mark`, or `None` when code
+/// other than what follows the read here may use it.
+priv fn match_local_source(s: State, r: Request, src: u32, mark: MatchStageMark) -> Option<MatchCopySource> {
+    // A defer, an enclosing loop or another body may read the source after this match: it is
+    // only consumed here when it is this body's own and declared inside every loop around the match.
+    if s.in_defer { return .None }
+    let lidx = src.to_u64()
+    let lid: blood.LocalId = blood.Ordinal.of(lidx)
+    if s.cur != 0 && s.cur.to_u64() < s.bodies.len() {
+        if lidx < s.bodies[s.cur.to_u64()].boundary || s.bodies[s.cur.to_u64()].outer.contains(lid) { return .None }
+    }
+    let scope_at: u64 = 0
+    for k in 0..s.b.unwinds.len() {
+        if (s.b.unwinds[k] is UnwindItem.Scope { locals } && locals.contains(lid)) { scope_at = k + 1 }
+    }
+    let defers: Vec<u64> = []
+    for k in scope_at..s.b.unwinds.len() {
+        match s.b.unwinds[k] {
+            UnwindItem.Loop { .. } => return .None,
+            UnwindItem.Defer { id } => defers.push(id.raw.to_u64()),
+            _ => (),
+        }
+    }
+    .Some(MatchCopySource { local: src, op_after: mark.ops, block: mark.block, live: mark.live, defers, scopes: conc_scope_frames(r.scope) })
+}
+
+/// When the source of slot place `place` misses a write to its copy: judged by the parameter or
+/// local the operand it starts in is a place of, fields and indexes included. When that is a binding
+/// an earlier pattern made, what the binding was read from misses it too.
+priv fn match_row_lost(env: Env, s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, place: PatPlace, after: MatchLetSide, columns: Vec<PatColumn>) -> MatchWriteLost fails { blood.Rejected } {
+    let .Some(from) = match_operand(env.d, scrutinee, t, place, columns) else { return .Never }
+    let .Some(root) = ref_place_root(env.d, from.e) else { return .Always }
+    if root.id >= env.d.exprs.len() { return .Never }
+    let (src, binder): (u32, blood.Binder) = match env.d.exprs[root.id] {
+        std.meta.ExprNode.Param { index } => (index, local_row(s, index).binder),
+        std.meta.ExprNode.Local { name } => {
+            let b = binding(r.scope, name, site(root))?
+            (b.local, b.binder)
+        },
+        _ => return .Never,
+    }
+    if binder is blood.Binder.View { return .Never }
+    if !(binder is blood.Binder.Move) || match_through_view(s.b.g.types, from, place) { return .Always }
+    let .Some(own) = match_local_source(s, r, src, after.mark) else { return .Always }
+    // A tuple literal's items are places of their own, which the matched value's place does not name.
+    if from.depth == 0 && after.local == .Some(src) { own.part = after.part.clone() }
+    let lost: MatchWriteLost = .While { sources: [own] }
+    for pb in s.match_pat_binds { if pb.local == src { lost = match_lost_join(move lost, pb.lost) } }
+    lost
+}
+
+/// A write lost by either.
+priv fn match_lost_join(move a: MatchWriteLost, b: MatchWriteLost) -> MatchWriteLost {
+    match (move a, b) {
+        (.Always, _) | (_, .Always) => .Always,
+        (.While { sources }, .While { sources: more }) => { sources.append_cloned(more); .While { sources } },
+        (.While { sources }, .Never) => .While { sources },
+        (.Never, other) => other.clone(),
+    }
 }
 
 /// Judges each binding a pattern over a view makes against the operand its slot reads in every
@@ -844,10 +908,10 @@ priv fn match_row_source(env: Env, s: State, r: Request, scrutinee: std.meta.Exp
 /// binding: one bound from a copy owns nothing, and one bound from an owned part owns it only while
 /// the sources that part hinges on are dead. `marks` are where each holder's staging read ends.
 pub fn match_pat_judge(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, marks: Vec<MatchStageMark>) -> Vec<MatchCopyBind> fails { blood.Rejected, blood.Unsupported } {
-    match_pat_judge_in(env, mut s, r, scrutinee, t, plan, bindings, marks, [])?
+    match_pat_judge_in(env, mut s, r, scrutinee, t, plan, bindings, marks, [], .None)?
 }
 
-priv fn match_pat_judge_in(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, marks: Vec<MatchStageMark>, columns: Vec<PatColumn>) -> Vec<MatchCopyBind> fails { blood.Rejected, blood.Unsupported } {
+priv fn match_pat_judge_in(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, marks: Vec<MatchStageMark>, columns: Vec<PatColumn>, after: Option<MatchLetSide>) -> Vec<MatchCopyBind> fails { blood.Rejected, blood.Unsupported } {
     if marks.len() == 0 { return [] }
     let out: Vec<MatchCopyBind> = Vec.with_capacity(bindings.len())
     for pb in bindings {
@@ -855,6 +919,7 @@ priv fn match_pat_judge_in(env: Env, mut s: State, r: Request, scrutinee: std.me
         // each reads a `move`d or consumed operand, and owned only when each reads an owned part.
         let all_move = true
         let all_owned = true
+        let lost: MatchWriteLost = .Never
         let sources: Vec<MatchCopySource> = []
         for row in plan.rows {
             let found = MatchRowSource { is_move: false, owned: false }
@@ -863,6 +928,7 @@ priv fn match_pat_judge_in(env: Env, mut s: State, r: Request, scrutinee: std.me
                     found = if slot.place.input is PatInput.Consume {
                         MatchRowSource { is_move: true, owned: true }
                     } else {
+                        lost = match_lost_join(move lost, match_row_lost(env, s, r, scrutinee, t, slot.place, after ?? MatchLetSide { mark: marks[0] }, columns)?)
                         match_row_source(env, s, r, scrutinee, t, slot.place, marks, columns)?
                     }
                     break
@@ -873,16 +939,17 @@ priv fn match_pat_judge_in(env: Env, mut s: State, r: Request, scrutinee: std.me
             sources.append_move(move found.sources)
         }
         if all_move { continue }
-        let judged = MatchCopyBind { local: pb.binding.local, owned: all_owned, sources }
+        let judged = MatchCopyBind { local: pb.binding.local, owned: all_owned, sources, lost }
         s.match_pat_binds.push(judged.clone())
         out.push(judged)
     }
     out
 }
 
-/// A refutable pattern's (`is`, `let ... else`) bindings over a view, judged from where its
-/// scrutinee's staging read ends (match_pat_judge): a `match` over one owns only what it does.
-pub fn match_pat_judge_at(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, mark: MatchStageMark) fails { blood.Rejected, blood.Unsupported } {
-    let _ = match_pat_judge(env, mut s, r, scrutinee, t, plan, bindings, [mark])?
+/// A destructuring `let`'s bindings over a view, judged from where its scrutinee's staging read ends
+/// (match_pat_judge): a `match` over one owns only what it does. `after` is where its matching side
+/// starts, since a use of the source on the `else` side sees no write to a binding.
+pub fn match_pat_judge_at(env: Env, mut s: State, r: Request, scrutinee: std.meta.Expr, t: blood.TyId, plan: PatPlan, bindings: Vec<PatBind>, mark: MatchStageMark, after: MatchLetSide) -> Vec<MatchCopyBind> fails { blood.Rejected, blood.Unsupported } {
+    match_pat_judge_in(env, mut s, r, scrutinee, t, plan, bindings, [mark], [], .Some(after.clone()))?
 }
 

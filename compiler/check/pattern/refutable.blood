@@ -679,6 +679,22 @@ priv fn destructure_finish(env: Env, mut s: State, ctx: Context, depth: u64, suc
     v_typed(mut s, out, result)
 }
 
+/// The local or parameter value `n` is a place of, and the fields it goes through before anything
+/// else.
+priv fn destructure_part(s: State, n: u32) -> (Option<u32>, Vec<u32>) {
+    if s.vals[n.to_u64()].shape is VShape.Use { place, .. } && place.to_u64() < s.vals.len() {
+        if s.vals[place.to_u64()].shape is VShape.Place { local, path } {
+            let part: Vec<u32> = []
+            for step in path {
+                let VStep.Field { index, .. } = step else { break }
+                part.push(index)
+            }
+            return (.Some(local), move part)
+        }
+    }
+    (.None, [])
+}
+
 pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, input: std.meta.Expr, else_body: Option<std.meta.Expr>, pattern: std.meta.Pat, body: std.meta.Expr) -> u32 fails { blood.Rejected, blood.Unsupported } {
     let at = site(r.expr)
     let inferred = open_let(env.open, r.expr.id.to_u32())
@@ -734,6 +750,7 @@ pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, inp
     let total = pat_total(env, mut s, t, plan.normalized, at)?
     if !total && else_body is .None { fail reject(at, blood.Code.RefutableLet, []) }
     let is_use = s.vals[value.to_u64()].shape is VShape.Use
+    let (from_local, part) = destructure_part(s, value)
     let ref_consume = !total && access is PatInput.Consume
     let ref_enum = ref_consume && ref_is_enum(env, s, t, at)?
     if ref_consume && (!is_use || ref_enum) {
@@ -765,11 +782,15 @@ pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, inp
     let borrow = access is PatInput.View && pat_peel_has_linear(env, mut s, actual, site(input))?
     let p = pat_scope(mut s, plan, blood.Binder.Move)
     if borrow { pat_downgrade_linear_views(env, mut s, mut p.bindings, at)? }
-    // A `match` over a binding of a value left whole owns only what the binding does.
-    if access is PatInput.View { match_pat_judge_at(env, mut s, r, input, t, plan, p.bindings, staged)? }
     let scope = pat_bind_scope(r.scope, p.bindings)
     let yes = s.b.new_block()
     s.b.enter(yes)?
+    // A `match` over a binding of a value left whole owns only what the binding does.
+    let binds: Vec<MatchCopyBind> = if access is PatInput.View {
+        let after = MatchLetSide { mark: match_stage_mark(s), local: from_local, part }
+        match_pat_judge_at(env, mut s, r, input, t, plan, p.bindings, staged, after)?
+    } else { [] }
+    let defers_from = s.b.defers.len()
     // A destructuring let's body is the entire remainder of the enclosing block.
     let depth = s.b.open_scope(pat_locals(root, p.bindings))
     let body_req = child_scoped(r, body, move scope, r.ctx.elab)
@@ -787,6 +808,7 @@ pub fn destructure(env: Env, mut s: State, r: Request, written: std.meta.Ty, inp
     s.b.at = dispatch
     pat_tree(env, mut s, d, rows, [], mut fuel)?
     s.b.at = done
+    if fallback is .Some { match_copy_queue_let(mut s, input, body, yes, defers_from, move binds) }
     if dead {
         s.b.unwinds.truncate(depth)
         return destructure_dead(mut s, value, at, r.expr)?

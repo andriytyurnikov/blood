@@ -35,7 +35,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `extra_struct_field` | a literal writes a field the type does not declare | delete the field |
 | `invalid_index_type` | an index or slice bound that is signed or not an integer | index with `u64` (or `u8`/`u16`/`u32`, which widen losslessly) |
 | `invalid_place` | a write or `mut` call on something that is not a place | assign to a local, a field or `v[i]` |
-| `cannot_mutate_immutable_borrow` | a write through a read borrow | take `mut` on the parameter, or copy the value first |
+| `cannot_mutate_immutable_borrow` | a write through a read borrow, to the copy a `match` or `is` binding holds, or to a `let ... else` one that nothing reads afterwards | take `mut` on the parameter; for a binding, assign it back where it belongs |
 | `sealed_field_write` | a write to a sealed field from outside the type's home | add a method in the type's namespace |
 | `move_from_index` | moving a value out of an index place | copy it, remove/swap it, or use std.mem.take/replace for owned values |
 | `invalid_inout_argument` | a `mut` argument that is not a place | pass a local, a field or `v[i]` |
