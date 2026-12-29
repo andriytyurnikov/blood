@@ -98,6 +98,39 @@ test "a defer action's failure is the failure of the function that declares it; 
     assert def_boom_code("fn f() fails { Bad } { errdefer boom()?; boom()? }")? == "unhandled_failure"
 }
 
+test "a defer action's failure that skips a later statement or loop turn is a jump out of the action" {
+    let refused = [
+        "{ boom()?; x = 1u64 }",
+        "{ x = 1u64; boom()?; x = 2u64 }",
+        "{ let _ = boom()?; x = 1u64 }",
+        "{ let u = boom()?; let _ = u; x = 1u64 }",
+        "{ if x == 0u64 { boom()? }; x = 1u64 }",
+        "{ if x == 0u64 { fail Bad { n: 2u64 } }; x = 1u64 }",
+        "{ if x == 0u64 { boom()?; x = 1u64 } }",
+        "{ for _ in 0u64..3u64 { boom()? } }",
+        "{ try { boom()? } catch { Bad { .. } => { boom()?; x = 1u64 } } }",
+        "{ try { boom()? } catch { Bad { .. } => boom()? }; x = 1u64 }",
+    ]
+    for action in refused {
+        assert def_boom_code("fn f(mut x: u64) fails { Bad } { defer $action; () }")? == "jump_out_of_defer"
+    }
+    let accepted = [
+        "boom()?",
+        "{ boom()? }",
+        "{ boom()?; () }",
+        "{ let _ = boom()? }",
+        "{ x = 1u64; boom()? }",
+        "{ x = 1u64; fail Bad { n: 2u64 } }",
+        "{ x = 1u64; if x == 0u64 { boom()? } }",
+        "{ x = 1u64; if x == 0u64 { x = 3u64 } else { boom()? } }",
+        "{ try { boom()?; x = 2u64 } catch { Bad { .. } => () }; x = 1u64 }",
+        "{ x = 1u64; try { boom()? } catch { Bad { .. } => boom()? } }",
+    ]
+    for action in accepted {
+        assert def_boom_code("fn f(mut x: u64) fails { Bad } { defer $action; () }")? == "ok"
+    }
+}
+
 test "defer round-trips through canonical codec and printer" {
     let src = "fn f(mut x: u64) -> u64 { defer { x = x + 1u64 }; x }"
     let d = blood.resolve.resolve(blood.parse(src)?, 0, blood.Names { bindings: Map.new(), by_hash: Map.new(), prelude: [] })?.def

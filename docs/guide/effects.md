@@ -103,7 +103,7 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 
 - `defer action` runs reverse on fallthrough, `return`, `?`, `fail`, `break`, `continue`; traps skip defers. `errdefer action`/`errdefer { .. }` runs only on failure and cannot fail.
 - `defer close(move fd)?` propagates on normal exit; an existing failure wins during unwinding. Handle cleanup errors locally before returning a linear value, or the transfer is cancelled (`linear_not_consumed`).
-- Jumping out of an action (including `?` early return) is `jump_out_of_defer`.
+- `return`, `Option`/`Result` `?`, or failing mid-action is `jump_out_of_defer`.
 
 ## Diagnostic codes
 
