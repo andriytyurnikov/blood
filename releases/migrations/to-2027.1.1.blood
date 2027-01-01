@@ -31,6 +31,11 @@
 //   `std.Vec.filter`, `std.Vec.find_index`, `std.Vec.any`, `std.Vec.all`,
 //   `std.Vec.find`, `std.Vec.count`, `std.slice.for_each`, and
 //   `std.Option.unwrap_or_else`.
+// - `p = p op rhs` (and `p op= rhs`) is now rejected with `live_view` when `rhs`
+//   takes `p`, or a place overlapping it, as `mut` (`x += f(mut x)`,
+//   `r.at += r.read()`). The left operand is read before `rhs` runs, so the
+//   callee's write was silently overwritten. Run the call first
+//   (`let n = f(mut x)`), then assign (`x += n`).
 // - Bare enum `T =>` catch arms (including when enum `T` has a same-name
 //   variant `T`) are now rejected; write `T.T =>`, `e: T =>`, or `_: T =>`.
 // - Incoming foreign `bool` values greater than `1` now trap `assertion_failed`
