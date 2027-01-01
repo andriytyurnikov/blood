@@ -21,8 +21,9 @@ test "clock" {
 - One `provide` sorts deps and drops stateful layers LIFO. Wrapping layers
   (`layer S.Wrap: S needs { S }`) stack left-to-right above the base in any base position
   (`provide { S.Live, S.Auth, S.Log }`: `S.Log` innermost).
-- Services are open interfaces (pure code too): libraries ask `needs { S }`; any pkg writes a
+- Services are open interfaces (pure too): libraries ask `needs { S }`; any pkg writes a
   `layer`.
+- `provide` is lexical: outer closures/layers keep their services (`dead_provide`).
 - Single-service layers are bare (`S = L` disambiguates); `layer B = { A, C }` groups layers; `provide { std.sys.Host }` is roots-only, lazy.
 - Layers take `view`/`move` state (`mut`: `layer_captures_borrow`), may declare `fails`, bind `let` steps, and register `defer`/`errdefer` calls (one direct non-generic call, no nested args; `errdefer` cannot fail); ops narrow/omit the op's `fails`.
 
@@ -30,7 +31,7 @@ test "clock" {
 
 - Closure types (`T -> R`, `|T| -> R`) have no `needs` clause. Inline callback literals inherit the
   caller's ambient `needs` and run under the caller's `provide` stack (missing wiring is
-  `service_wiring`). Two exclusions apply: non-`@inline` synchronous callbacks refuse
+  `service_wiring`). Exceptions: non-`@inline` synchronous callbacks refuse
   `std.mem.Arena` (`service_wiring`), and parallel callbacks (`par_map`, `par_for`) forward only
   `shareable` services. A named `fn` with `needs` can also be passed to an inline `T -> R` parameter
   when the caller holds or provides its services.
@@ -39,7 +40,7 @@ test "clock" {
 - Stored `fn(...)` values carry no ambient services or failures. Passing or storing a named `fn`
   with `needs` or `fails` as `fn(...)` is `second_class_closure`; calling an ambient service inside
   a stored `fn(...)` body is `service_wiring`.
-- Traits and `impl` blocks are strictly pure: `needs` on an `impl` header is `syntax_error`, `needs`
+- Traits and `impl` blocks are pure: `needs` on an `impl` header is `syntax_error`, `needs`
   on a trait or `impl` method is `old_syntax`, and trait or service ops cannot take a `fails E`
   callback (`type_mismatch` on `impl`). Trait methods may declare concrete `fails { E }`, and each
   `impl` must match that exact row. For capability-bearing operations, use a `service` and put
@@ -87,7 +88,7 @@ pub fn main() -> u8 needs { std.sys.Stdio } {
   to catch only `f`. `SilentCatch`/`EmptyCatchSwallow` warn on dropping catch-alls or `()`/`""`
   arms.
 - `catch` guards must be pure read-only: no assignment, mutation, move, `defer`, `fail`, or `needs` calls (`invalid_pattern_guard`).
-- `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1; catch them to say more.
+- `main` returns `()` or its `u8` exit status. Uncaught failures print `blood failure:` and exit 1.
 - A trailing `e => ..` catches remaining errors: one type prints with `"$e"` (`Show`); for several,
   `e` can only be re-raised (`fail e`), so match each: `std.sys.IoError { path, kind } => ..`.
 
@@ -102,7 +103,7 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 ```
 
 - `defer action` runs reverse on fallthrough, `return`, `?`, `fail`, `break`, `continue`; traps skip defers. `errdefer action`/`errdefer { .. }` runs only on failure and cannot fail.
-- `defer close(move fd)?` propagates on normal exit; an existing failure wins during unwinding. Handle cleanup errors locally before returning a linear value, or the transfer is cancelled (`linear_not_consumed`).
+- `defer close(move fd)?` propagates on normal exit; an existing failure wins during unwinding. Handle cleanup errors before returning a linear value, or the transfer is cancelled (`linear_not_consumed`).
 - Jumping out of an action (including `?` early return) is `jump_out_of_defer`.
 
 ## Diagnostic codes
@@ -110,7 +111,7 @@ fn write_line(path: str, line: str) -> () needs { std.sys.Fs } fails { std.sys.I
 | Code | Raised when / fix |
 |---|---|
 | `unhandled_failure` | `try`/fn misses a failure: catch or add to `fails` |
-| `unreachable_catch_arm` | arm that can't match: delete it, or check the error's type |
+| `unreachable_catch_arm` | arm can't match: delete it or check the error's type |
 | `service_wiring` | `provide` capability fn cannot hold, or no provider: add `needs` or provide at root |
 | `missing_provider` | layer needs unprovided service: add to same `provide` or `needs` one level up |
 
