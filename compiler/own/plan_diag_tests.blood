@@ -249,7 +249,8 @@ test "CP1 taking the second read parameter reports parameter one" {
     let cur = flow_cursor(checked.cfg, checked.domains, checked.flow.slabs, checked.cfg.entry)
     let out = CheckResult { diags: [] }
     let env = pd_sigs()
-    let ctx = CheckBodyCtx { g: checked.cfg, env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }
+    let lent = lent_none()
+    let ctx = CheckBodyCtx { g: checked.cfg, env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent }
     check_authority(ctx, cur, blood.Ordinal.of(1), false, true, false, blood.Ordinal.of(0), mut out)?
     assert out.diags.len() == 1
     assert out.diags[0].why is Why.ReadParam { param: 1 }

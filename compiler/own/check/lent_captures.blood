@@ -1,0 +1,130 @@
+/// Storage a spliced call's block literals captured, lent from the literal to the call. Expansion
+/// copies each literal's body past the arguments evaluated after it, so a write between the two
+/// would be seen by a body that captured the old value. A call that stayed holds a loan there.
+namespace blood.own
+
+/// The captures of one block literal: their unresolved `SplicedRows`, reading only what its body
+/// loads, and every path those reach with the loans held at the call's entry.
+priv struct LentLiteral {
+    priv made: blood.cfg.OpId
+    priv rows: SplicedRows
+    priv reach: Vec<OwnPathId>
+}
+
+/// Each lent literal of one graph, and for a storing op the literals lent across it.
+priv struct LentCaptures {
+    priv literals: Vec<LentLiteral>
+    priv across: Map<blood.cfg.OpId, Vec<u64>>
+}
+
+/// A graph with nothing lent yet.
+priv fn lent_none() -> LentCaptures { LentCaptures { literals: [], across: Map.new() } }
+
+/// Records the literals of `sc`, whose captures' `rows` read `loads`, `cur` standing at its entry.
+priv fn lent_add_call(mut l: LentCaptures, g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, rpo: RpoCfg, cur: StateCursor, sc: blood.cfg.SplicedCallSite, rows: SplicedRows, loads: Vec<Vec<OwnPathId>>, mut memo: Option<TypeMemo>) fails { blood.Unsupported } {
+    let entry = sc.entry ?? fail own_malformed(g.header.hash, 0u32)
+    if !rpo.reached[blood.Ordinal.index(entry)] { return }
+    let from: u64 = 0
+    while from < sc.captures.len() {
+        let made = sc.captures[from].made
+        let to = from + 1
+        while to < sc.captures.len() && sc.captures[to].made == made { to += 1 }
+        let stores = lent_stores(g, rpo, made, entry)?
+        if stores.len() != 0 {
+            let own = SplicedRows {
+                reads: loads.slice(from, to),
+                writes: rows.writes.slice(from, to),
+                opaque_writes: if rows.track_opaque { rows.opaque_writes.slice(from, to) } else { [] },
+                all_opaque: if rows.track_opaque { rows.all_opaque.slice(from, to) } else { [] },
+                track_opaque: rows.track_opaque,
+            }
+            let reach: Vec<OwnPathId> = []
+            for paths in own.reads { for p in check_resolved_paths_in(d, flow.loans, cur, paths, .Read, mut memo) { reach.push(p) } }
+            for paths in own.writes { for p in lent_written_paths(g, env, d, flow, cur, paths, mut memo) { reach.push(p) } }
+            let at = l.literals.len()
+            l.literals.push(LentLiteral { made, rows: own, reach })
+            for id in stores {
+                let held = l.across.get_cloned(id) ?? []
+                held.push(at)
+                l.across.insert(id, held)
+            }
+        }
+        from = to
+    }
+}
+
+/// The ops that can store on a path from `made` to block `entry`. `made` dominates `entry`, so a
+/// walk back that stops at it never leaves the arguments: a loop around the call, or an argument
+/// that returns or breaks, is not on such a path. Reaching the graph's entry first is malformed.
+priv fn lent_stores(g: blood.cfg.Cfg, rpo: RpoCfg, made: blood.cfg.OpId, entry: blood.cfg.BlockId) -> Vec<blood.cfg.OpId> fails { blood.Unsupported } {
+    let out: Vec<blood.cfg.OpId> = []
+    let seen: Set<blood.cfg.BlockId> = Set.new()
+    let work = rpo.preds[blood.Ordinal.index(entry)].clone()
+    let found = false
+    while work.len() != 0 {
+        let b = work.pop() ?? break
+        let bi = blood.Ordinal.index(b)
+        if !rpo.reached[bi] || !seen.insert(b) { continue }
+        let k = g.blocks.rows[bi].ops.len()
+        let stop = false
+        while k > 0 {
+            k -= 1
+            let id = g.blocks.rows[bi].ops[k]
+            if id == made { stop = true; break }
+            // A `Read` that moves out is a use after move where the body reads it, and a `SpliceMut`
+            // only acquires: the spliced body stores.
+            if g.op_view(id) is blood.cfg.Op.Fill | blood.cfg.Op.Bind | blood.cfg.Op.Call | blood.cfg.Op.Intrinsic | blood.cfg.Op.Closure { out.push(id) }
+        }
+        if stop { found = true; continue }
+        if b == g.entry { fail own_malformed(g.header.hash, blood.Ordinal.index(made).to_u32()) }
+        for p in rpo.preds[bi] { work.push(p) }
+    }
+    if !found { fail own_malformed(g.header.hash, blood.Ordinal.index(made).to_u32()) }
+    out
+}
+
+/// Every place a write of `paths` reaches, as `spliced_pairs_of` resolves a row's writes.
+priv fn lent_written_paths(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, flow: FlowResult, cur: StateCursor, paths: Vec<OwnPathId>, mut memo: Option<TypeMemo>) -> Vec<OwnPathId> {
+    let all = paths.clone()
+    for at in check_open_writes(g, env, d, paths, mut memo) { all.push(at) }
+    check_resolved_paths_in(d, flow.loans, cur, all, .Write { g, env }, mut memo)
+}
+
+/// `check_exclusive` for an access that stores, which a capture lent across its op refuses too.
+priv fn check_store(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck, also: Vec<u64>, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let before = out.diags.len()
+    check_exclusive(ctx, cur, at, also, mut out)
+    if out.diags.len() == before { check_lent_store(ctx, cur, at, mut memo, mut out) }
+}
+
+/// Refuses the store `at` when it lands in a capture lent across its op.
+priv fn check_lent_store(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck, mut memo: Option<TypeMemo>, mut out: CheckResult) {
+    let Option.Some(held) = ctx.lent.across.get_view(at.id) else { return }
+    for li in held {
+        if !lent_store_meets(ctx, cur, at, ctx.lent.literals[li], mut memo) { continue }
+        out.diags.push(CheckDiag {
+            code: blood.Code.LiveView
+            site: ctx.g.op_site(at.id)
+            why: Why.Loan { local: check_path_local(ctx.domains, at.path), lender: Option.None, view_holder: Option.None, borrow_op: Option.Some(ctx.lent.literals[li].made) }
+        })
+        return
+    }
+}
+
+priv fn lent_store_meets(ctx: CheckBodyCtx, cur: StateCursor, at: ExclusiveCheck, lit: LentLiteral, mut memo: Option<TypeMemo>) -> bool {
+    // A fill of a handle's own slot stores into nothing the handle names.
+    let slot_only = at.refill is Option.Some && !check_store_reaches_opaque(ctx.domains, at.path)
+    if slot_only { return lit.reach.any(|p| own_path_overlaps(ctx.domains.tree, p, at.path)) }
+    let stored = lent_written_paths(ctx.g, ctx.env, ctx.domains, ctx.flow, cur, [at.path], mut memo)
+    if check_paths_overlap_any(ctx.domains.tree, stored, lit.reach) { return true }
+    if !lit.rows.track_opaque { return false }
+    let rows = lit.rows.clone()
+    let n = rows.reads.len()
+    rows.reads.push([])
+    rows.writes.push([at.path])
+    rows.opaque_writes.push([])
+    rows.all_opaque.push(true)
+    let pairs = spliced_pairs_of(ctx.g, ctx.env, ctx.domains, ctx.flow, cur, mut rows, mut memo)
+    for i in 0..n { if spliced_pairs_meet(pairs, ctx.domains, ctx.flow, cur, rows, i, n) { return true } }
+    false
+}

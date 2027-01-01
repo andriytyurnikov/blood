@@ -1,0 +1,106 @@
+/// Ownership of a store in an argument evaluated after a block literal: an `@inline` callee, whose
+/// body and literal are spliced past that argument, answers as a callee that stays a call.
+namespace blood.own
+
+priv const LATER_FNS: str = """
+struct P { a: u64, b: u64 }
+fn mk() -> P { P { a: 1u64, b: 2u64 } }
+fn get_a(p: P) -> u64 { p.a }
+fn whole(p: P) -> P { P { a: p.a, b: p.b } }
+fn set_a(mut p: P) -> u64 { p.a = 9u64; 1u64 }
+fn set_b(mut p: P) -> u64 { p.b = 9u64; 1u64 }
+fn set_n(mut n: u64) -> u64 { n = 9u64; 1u64 }
+fn first(s: [u64]) -> u64 { s[0u64] }
+fn put0(mut s: [u64]) -> u64 { s[0u64] = 9u64; 1u64 }
+fn run(f: () -> u64) -> u64 { f() }
+"""
+
+priv fn later_verdict(attr: str, sig: str, body: str) -> str fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    let call = "${attr}fn call(f: () -> u64, k: u64) -> u64 { f() + k }"
+    let last = "${attr}fn last(k: u64, f: () -> u64) -> u64 { f() + k }"
+    let both = "${attr}fn both(f: () -> u64, g: () -> u64, k: u64) -> u64 { f() + g() + k }"
+    compile_probe_expanded("${STRICT_STD}${P0_STD}${SPLIT_STD}$LATER_FNS\n$call\n$last\n$both\nfn t$sig -> u64 { $body }", ".t")?.verdict
+}
+
+/// The verdicts of `body` with `call`, `last` and `both` spliced, then with them left as calls.
+priv fn later_verdicts(sig: str, body: str) -> (str, str) fails { std.Malformed, NotFound, blood.Rejected, blood.Unsupported } {
+    (later_verdict("@inline ", sig, body)?, later_verdict("", sig, body)?)
+}
+
+test "a later argument that stores into a literal's capture is refused through an @inline callee as through a call" {
+    let refused = [
+        ("()", "let n: u64 = 1u64; call(|| n, { n = 9u64; 1u64 })")
+        ("()", "let n: u64 = 1u64; call(|| n, set_n(mut n))")
+        ("()", "let p = mk(); call(|| p.a, { p.a = 9u64; 1u64 })")
+        ("()", "let p = mk(); call(|| p.a, set_a(mut p))")
+        ("()", "let p = mk(); call(|| get_a(p), set_a(mut p))")
+        ("(mut n: u64)", "call(|| n, set_n(mut n))")
+        ("(c: bool)", "let n: u64 = 1u64; call(|| n, if c { set_n(mut n) } else { 2u64 })")
+        ("(c: bool)", "let n: u64 = 1u64; call(|| n, { while c { n = 9u64 }; 1u64 })")
+        ("(c: bool)", "let n: u64 = 1u64; let q: u64 = 0u64; while c { q = call(|| n, { n = 9u64; 1u64 }) }; q")
+        ("()", "let n: u64 = 1u64; both(|| 5u64, || n, set_n(mut n))")
+        ("()", "let n: u64 = 1u64; call(|| n, call(|| 2u64, set_n(mut n)))")
+        ("()", "let n: u64 = 1u64; call(|| n, call(|| set_n(mut n), 1u64))")
+        ("()", "let n: u64 = 1u64; call(|| call(|| n, 1u64), set_n(mut n))")
+        ("()", "let n: u64 = 1u64; call(|| call(|| n, set_n(mut n)), 1u64)")
+        // The store is in a closure a plain callee runs.
+        ("()", "let n: u64 = 1u64; call(|| n, run(|| { n = 9u64; 1u64 }))")
+        ("()", "let n: u64 = 1u64; call(|| { n = n + 1u64; n }, { n = 9u64; 1u64 })")
+        // The store reaches the capture through another name of its elements.
+        ("(mut s: [u64])", "let m = s; call(|| first(s), { m[0u64] = 9u64; 1u64 })")
+    ]
+    for (sig, body) in refused {
+        let got = later_verdicts(sig, body)?
+        assert "$body: ${got.0}, ${got.1}" == "$body: live_view, live_view"
+    }
+}
+
+test "an argument that leaves a literal's captures alone is accepted through an @inline callee as through a call" {
+    let accepted = [
+        ("()", "let n: u64 = 1u64; call(|| n, n)")
+        ("()", "let n: u64 = 1u64; last(set_n(mut n), || n)")
+        ("()", "let n: u64 = 1u64; call(|| n, 1u64) + set_n(mut n)")
+        ("()", "let n: u64 = 1u64; let m: u64 = 1u64; call(|| n, set_n(mut m))")
+        ("(c: bool)", "let n: u64 = 1u64; let q: u64 = 0u64; while c { q = call(|| n, 1u64); n = q }; q")
+        ("(c: bool)", "let n: u64 = 1u64; call(|| n, { if c { n = 9u64; return n }; 1u64 })")
+        ("(c: bool)", "let n: u64 = 1u64; let q: u64 = 0u64; while c { q = call(|| n, { if q == 1u64 { n = 9u64; break }; 1u64 }) }; q")
+        ("()", "let n: u64 = 1u64; call(|| { n = n + 1u64; n }, 1u64)")
+        ("(mut s: [u64])", "let m = s; call(|| first(s), m[0u64])")
+    ]
+    for (sig, body) in accepted {
+        let got = later_verdicts(sig, body)?
+        assert "$body: ${got.0}, ${got.1}" == "$body: accepted, accepted"
+    }
+}
+
+test "an @inline callee keeps a store into a field its literal's body does not load" {
+    let kept = [
+        "let p = mk(); call(|| p.a, { p.b = 9u64; 1u64 })"
+        "let p = mk(); call(|| p.a, set_b(mut p))"
+        "let p = mk(); call(|| get_a(p), { p.b = 9u64; 1u64 })"
+        "let p = mk(); call(|| p.a, run(|| { p.b = 9u64; 1u64 }))"
+    ]
+    for body in kept { assert "$body: ${later_verdicts("()", body)?.0}" == "$body: accepted" }
+    // The callee reads both fields, so neither can be stored.
+    assert later_verdicts("()", "let p = mk(); call(|| whole(p).a, { p.b = 9u64; 1u64 })")?.0 == "live_view"
+}
+
+test "a later argument may store into the other half of a split slice, never into the captured one" {
+    let halves = "let (l, r) = std.slice.split_at_mut(mut s, 1u64);"
+    let other = later_verdicts("(mut s: [u64])", "$halves call(|| first(l), put0(mut r))")?
+    assert other.0 == "accepted"
+    assert other.1 == "accepted"
+    let same = later_verdicts("(mut s: [u64])", "$halves call(|| first(l), put0(mut l))")?
+    assert same.0 == "live_view"
+    assert same.1 == "live_view"
+}
+
+test "a spliced call that captures and has no entry is refused as malformed" {
+    let src = "namespace p\n@inline fn call(f: () -> u64, k: u64) -> u64 { f() + k }\nfn t() -> u64 { let n: u64 = 1u64; call(|| n, 1u64) }"
+    let p = compile_probe_expanded(src, ".t")?
+    assert p.verdict == "accepted"
+    let g = p.cfg.clone()
+    g.spliced_calls[0].entry = Option.None
+    assert try { g.validate()?; false } catch { blood.Unsupported { .. } => true }
+    assert try { let _ = check_body_full(g, p.env, [], Option<u32>.None)?; false } catch { blood.Unsupported { .. } => true, blood.Rejected { .. } => false }
+}

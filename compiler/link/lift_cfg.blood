@@ -321,7 +321,7 @@ priv fn lift_project(
         let caps: Vec<blood.cfg.SplicedCapture> = Vec.with_capacity(sc.captures.len())
         for c in sc.captures {
             let at = for k in 0..named.len() { if named[k] == c.facts { break k } } else { fail link_stop(LinkStop.BadCallback) }
-            caps.push(blood.cfg.SplicedCapture { place: lift_place_req(places, c.place)?, facts: at.to_u32(), row: c.row })
+            caps.push(blood.cfg.SplicedCapture { place: lift_place_req(places, c.place)?, facts: at.to_u32(), row: c.row, made: c.made })
         }
         spliced.push(blood.cfg.SplicedCallSite { entry: sc.entry, span: sc.span, callee: try { blood.cfg.MapIds.map_ids(sc.callee, renames)? } catch { blood.Unsupported { .. } => fail link_stop(LinkStop.BadCallback) }, args, captures: caps, forwarded_caps: sc.forwarded_caps, evidence: sc.evidence.clone() })
     }
