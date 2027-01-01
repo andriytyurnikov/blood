@@ -247,7 +247,7 @@ test "direct_leaf_eligible enforces op limit, @inline allowance, and emit_unit_l
     assert !direct_leaf_eligible(ai_fn, fn_tys)
 }
 
-test "direct_leaf_eligible allows always_inline Closure + CallFn wrappers while rejecting non-inline, MakeFn, MakeStackFn, and Fn" {
+test "direct_leaf_eligible allows Closure + CallFn wrappers with or without @inline while rejecting oversized unmarked ones, MakeFn, MakeStackFn, and Fn" {
     let clo_tys: Vec<compiler.BirTypeNode> = [
         compiler.BirTypeNode.Scalar { scalar: compiler.BirScalar.U64 },
         compiler.BirTypeNode.Closure { params: [], ret: 0, forwards_fails: false },
@@ -257,16 +257,19 @@ test "direct_leaf_eligible allows always_inline Closure + CallFn wrappers while 
     wrapper.slots = [compiler.BirSlot { id: 0, name: "f", ty: 1, kind: compiler.BirSlotKind.ParamValue }]
     wrapper.reg_types = [0]
     wrapper.blocks[0].insts = [compiler.BirInst { origin: Option.None, op: compiler.BirOp.CallFn { dst: 0, callee: 0, args: [] }, body_start: 0, body_len: 0 }]
-    assert direct_leaf_eligible(wrapper.clone(), clo_tys.clone())
+    assert direct_leaf_eligible(wrapper, clo_tys)
 
     let non_inline = wrapper.clone(); non_inline.always_inline = false
-    assert !direct_leaf_eligible(non_inline, clo_tys.clone())
+    assert direct_leaf_eligible(non_inline, clo_tys)
+    let call = non_inline.blocks[0].insts[0].clone()
+    while direct_leaf_op_count(non_inline) <= DIRECT_LEAF_MAX_OPS { non_inline.blocks[0].insts.push(call.clone()) }
+    assert !direct_leaf_eligible(non_inline, clo_tys)
     let soft_wrapper = wrapper.clone(); soft_wrapper.always_inline = false; soft_wrapper.inline_hint = true
-    assert direct_leaf_eligible(soft_wrapper, clo_tys.clone())
+    assert direct_leaf_eligible(soft_wrapper, clo_tys)
 
     let mk_fn = wrapper.clone()
     mk_fn.blocks[0].insts = [compiler.BirInst { origin: Option.None, op: compiler.BirOp.MakeFn { dst: 0, code: 1, captures: [] }, body_start: 0, body_len: 0 }]
-    assert !direct_leaf_eligible(mk_fn, clo_tys.clone())
+    assert !direct_leaf_eligible(mk_fn, clo_tys)
 
     let mk_stack = wrapper
     mk_stack.blocks[0].insts = [compiler.BirInst { origin: Option.None, op: compiler.BirOp.MakeStackFn { dst: 0, code: 1, captures: [] }, body_start: 0, body_len: 0 }]

@@ -282,6 +282,8 @@ priv fn dev_build_leaf_pool(ctx: DirectWorkerCtx, work: Vec<DevWork>) -> DevLeaf
             total_i += blk.insts.len()
             if total_i > max_i { too_big = true; break }
         }
+        // Attaching a leaf makes its caller verify again, so dev takes closure-taking leaves only when marked.
+        if !(f.always_inline || f.inline_hint) && emit_direct_has_fn_type(dec.types) { continue }
         if too_big || !blood.link.direct_leaf_eligible(f, dec.types) || dev_route_gap(f) is .Some { continue }
         let calls = blood.link.direct_fn_call_targets(f, dec.refs)
         let cand = blood.link.DirectLeafCandidate { id: w.unit.id, function: dec.function, refs: dec.refs, types: dec.types }
