@@ -16,6 +16,10 @@
 //   into `Result` also now rejects when `f` and `cb` yield two distinct error
 //   types, and `??` or `try` on a direct `@inline` closure forwarding an open
 //   `fails E` row is rejected with `unhandled_failure`.
+// - A failure (`f()?` or `fail`) that leaves a `defer` action is now rejected
+//   with `jump_out_of_defer` when a later statement or loop turn of the action
+//   would be skipped. Handle it inside the action (`catch`, `??`, or `try`), or
+//   make it the action's last step (`defer close(x)?` is unchanged).
 // - `--target wasm32-wasip2` and other non-`wasip1` numbered WASI triples
 //   (such as `wasm32-wasip3`, `wasm32-wasip0`, `wasm32-wasi1`, and
 //   `wasm32-wasi2`) are now rejected as unrecognized instead of silently

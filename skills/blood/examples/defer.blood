@@ -5,7 +5,7 @@
 /// (`linear_not_consumed`) because a failing cleanup cancels the transfer; handle cleanup errors
 /// locally first. `errdefer` runs only on failure, and failures inside `errdefer` or nested
 /// cleanups must be handled locally. Jumps out of a defer action, including an `Option` or `Result`
-/// `?`, are refused (`jump_out_of_defer`).
+/// `?` and a failure that would skip a later step of the action, are refused (`jump_out_of_defer`).
 namespace example.defer_demo
 
 /// Creates or truncates `path`, writes `line`, and attempts to close the descriptor (ignoring close

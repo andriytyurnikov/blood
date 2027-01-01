@@ -333,10 +333,12 @@ test "#244: real raw-byte sibling files stay distinct in -o and --json (POSIX)" 
         // A str cleanup cannot name these files, so they are removed by bytes first or the next
         // run inherits them.
         defer {
-            let cdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(base)?
-            let _ = cdir.unlink_at_bytes(n1.view_of(), 0) ?? ()
-            let _ = cdir.unlink_at_bytes(n2.view_of(), 0) ?? ()
-            std.os.DirFd.close_quiet(move cdir)
+            let _ = try {
+                let cdir: std.os.DirFd = std.os.DirFd.open_dir_nofollow(base)?
+                let _ = cdir.unlink_at_bytes(n1.view_of(), 0) ?? ()
+                let _ = cdir.unlink_at_bytes(n2.view_of(), 0) ?? ()
+                std.os.DirFd.close_quiet(move cdir)
+            }
             let _ = try std.os.remove_all(base)
         }
         // A filesystem may refuse a byte that is not UTF-8 (macOS mounts vary); the synthetic test
