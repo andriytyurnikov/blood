@@ -93,6 +93,10 @@
 //   `objc.Runtime` are now `pub shareable extern service` (external layers
 //   cannot implement an `extern service`).
 
+// - CLI: `-o`, `--emit-header`, `--self-profile-trace`, `--save`, and `--folded`
+//   now reject a path ending in a Blood source extension, in any letter case
+//   (exit code 2). Previously the output replaced the source or manifest at that
+//   path. Pass a path with another extension, or none.
 // - `blood pkg show NAME` is removed and merged into `blood pkg info NAME` (no
 //   alias). `blood pkg info` now works offline inside or outside a workspace,
 //   attaches catalog metadata and installed `pkg.sig` signatures for official
