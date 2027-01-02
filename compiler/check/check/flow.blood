@@ -966,7 +966,12 @@ pub fn flow_defer(env: Env, mut s: State, r: Request, kind: blood.DeferKind, act
             fail blood.Unsupported { feature, site: blame, rule }
         }
     }
+    let raises: Vec<u32> = if save.try_depth < s.tries.len() { std.mem.take(mut s.tries[save.try_depth].defer_raises) } else { [] }
     let (id, raised) = defer_action_finish(mut s, move save, kind, site(action))?
+    if defer_skipping_raise(env.d, action, raises) is .Some(early) {
+        let text = "a failure here leaves the `defer` action and skips the rest of it: handle it with `catch`, or make it the action's last step"
+        fail reject(blood.Site.Expr { id: early }, blood.Code.JumpOutOfDefer, [blood.DiagArg.Word { text }])
+    }
     sub_req.expr = body
     sub_req.ctx = Context { mode: FailureMode.Plain, value: r.ctx.value, elab: r.ctx.elab }
     let b = expr(env, mut s, sub_req)?
@@ -1010,6 +1015,92 @@ pub fn defer_late_check(b: CfgBuilder) fails { blood.Rejected } {
     if b.unsettled_run() is Option.Some(at) {
         let blame: blood.Site = match at { Option.Some(id) => blood.Site.Expr { id }, Option.None => blood.Site.Whole }
         fail reject(blame, blood.Code.UnhandledFailure, [blood.DiagArg.Word { text: "this leaves through a `defer` whose action can fail by a call whose type was settled only after the `defer`'s block ended: annotate the type that call waits on" }])
+    }
+}
+
+/// The first of `raises` (the expressions whose failures leave `action`) written where leaving
+/// skips a later statement or loop turn of the action. Operands of one statement count as one
+/// step, so `close(open()?)?` at the end of an action is its last step.
+priv fn defer_skipping_raise(d: blood.Def, action: std.meta.Expr, raises: Vec<u32>) -> Option<u32> {
+    if raises.len() == 0 { return .None }
+    let n = d.exprs.len()
+    let marks: Vec<DeferStep> = Vec.filled(n, DeferStep.Unseen)
+    let work: Vec<(u64, bool)> = [(action.id, false)]
+    let kids: Vec<u32> = []
+    while work.len() > 0 {
+        let (id, early) = work.pop() ?? break
+        if id >= n || marks[id] is .Early || (marks[id] is .Last && !early) { continue }
+        marks[id] = if early { .Early } else { .Last }
+        match d.exprs[id] {
+            .Block { stmts, has_tail, tail } => {
+                let later = early
+                if has_tail {
+                    work.push((tail.id, later))
+                    later = later || !defer_step_idle(d, tail)
+                }
+                let i = stmts.len()
+                while i > 0 {
+                    i -= 1
+                    work.push((stmts[i].id, later))
+                    later = later || !defer_step_idle(d, stmts[i])
+                }
+            }
+            .Let { value, body, .. } => {
+                work.push((body.id, early))
+                work.push((value.id, early || !defer_step_idle(d, body)))
+            }
+            .Destructure { value, else_body, body, .. } => {
+                work.push((body.id, early))
+                if else_body is .Some(other) { work.push((other.id, early)) }
+                work.push((value.id, early || else_body is .Some || !defer_step_idle(d, body)))
+            }
+            .If { cond, then_branch, else_branch } => {
+                work.push((then_branch.id, early))
+                work.push((else_branch.id, early))
+                work.push((cond.id, early || !defer_step_idle(d, then_branch) || !defer_step_idle(d, else_branch)))
+            }
+            .Match { scrutinee, arms } => {
+                let later = early
+                for arm in arms {
+                    work.push((arm.body.id, early))
+                    later = later || !defer_step_idle(d, arm.body)
+                }
+                work.push((scrutinee.id, later))
+            }
+            .ProvideItems { items, body } => {
+                work.push((body.id, early))
+                let later = early || !defer_step_idle(d, body)
+                for item in items {
+                    match item {
+                        .Wiring { item: wired } => work.push((wired.value.id, later))
+                        .Service { layer, .. } => work.push((layer.id, later))
+                    }
+                }
+            }
+            // The inner cleanup runs on a failure too, and may not fail itself (defer_may_fail).
+            .Defer { body, .. } | .Errdefer { body, .. } => work.push((body.id, early))
+            node => {
+                let turns = node is .For { .. } | .TailLoop { .. } | .List { clause: .Some(_), .. }
+                kids.clear()
+                blood.push_expr_children(mut kids, node)
+                for k in kids { work.push((k.to_u64(), early || turns)) }
+            }
+        }
+    }
+    for id in raises { if id.to_u64() < n && marks[id.to_u64()] is .Early { break .Some(id) } } else { .None }
+}
+
+/// Where a step of a `defer` action stands: nothing of the action runs after a `Last` one.
+@derive(Copy)
+priv enum DeferStep { Unseen, Last, Early }
+
+/// Whether `e` runs nothing, so a failure before it skips no cleanup: `()`, a literal, a local.
+priv fn defer_step_idle(d: blood.Def, e: std.meta.Expr) -> bool {
+    if e.id >= d.exprs.len() { return true }
+    match d.exprs[e.id] {
+        .Unit | .Local { .. } | .Param { .. } | .Bool { .. } | .Int { .. } | .Uint { .. } | .LitU64 { .. } | .LitI64 { .. } | .Str { .. } | .Lit { .. } => true
+        .Block { stmts, has_tail, tail } => stmts.len() == 0 && (!has_tail || defer_step_idle(d, tail))
+        _ => false
     }
 }
 

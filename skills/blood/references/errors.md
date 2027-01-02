@@ -97,7 +97,7 @@ The parser can report a specific code such as `unclosed_delimiter` or fall back 
 | `reserved_copy` | a user method named `copy` | rename it: `copy` and `clone` are the language's |
 | `moved_read_param` | moving out of a read parameter | write `move` on the parameter, or copy it |
 | `invalid_repr` | a `@repr` the type cannot take | match the shape `@repr` requires |
-| `jump_out_of_defer` | a jump out of a `defer` action, including early return via `Option` or `Result` `?` | let the body fall through |
+| `jump_out_of_defer` | a jump out of a `defer` action, including `?` on an `Option` or `Result`, or a failure that skips the rest of the action | let the body fall through; handle the failure with `catch`, or make it the last step |
 | `effect_kind_mismatch` | a `needs` entry that names something that is not a service | name a service or composite layer (never a concrete layer, value or plain fn) |
 | `loop_move_capture` | a closure in a loop captures a value the loop moves | copy it, or restructure the capture |
 | `block_expand` | a `provide`, `defer` or `scope` block whose expansion was refused | read the inner fault |

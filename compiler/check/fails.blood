@@ -166,6 +166,7 @@ pub fn raise_path(env: Env, mut s: State, path: blood.SlotPath, at: blood.Site) 
         if !effect_contains(env, s.tries[depth - 1].raised, path, at)? {
             s.tries[depth - 1].raised.push(path.clone())
         }
+        if s.in_defer && at is .Expr(id) { s.tries[depth - 1].defer_raises.push(id) }
         if s.tries[depth - 1].on_fail_hint is .Some { drain_on_fail_hints(env, mut s, depth)? }
     } else {
         match env.own.node {

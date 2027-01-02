@@ -104,6 +104,8 @@ priv struct InlineCallFails {
 pub struct TryFrame {
     pub raised: Vec<blood.SlotPath>
     priv raises: u64 = 0
+    /// Expressions that raised into this frame inside a `defer` action (defer_skipping_raise).
+    priv defer_raises: Vec<u32> = []
     /// Single-shot withheld `?` `(want, ret_ty)` hint drained on first raise.
     priv on_fail_hint: Option<(blood.TyId, blood.TyId)> = .None
     /// Active call-scoped handler capture while checking `f(...)` for `??` or `try f()`.
