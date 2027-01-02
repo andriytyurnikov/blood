@@ -25,6 +25,15 @@ priv fn match_copy_queue_is(mut s: State, cond: std.meta.Expr, body: std.meta.Ex
     }
 }
 
+/// Queues the detached-copy check of a `let ... else` over a view. Its bindings live to the end of
+/// the block the `let` is in, so no join ends the watch: what is written there is still theirs. A
+/// later turn of a loop around it fills them again through blocks below `entry`, which are not walked.
+priv fn match_copy_queue_let(mut s: State, input: std.meta.Expr, body: std.meta.Expr, entry: blood.cfg.BlockId, defers_from: u64, move binds: Vec<MatchCopyBind>) {
+    if binds.len() == 0 { return }
+    let arm = MatchCopyArm { block: entry, defer_start: defers_from, defer_end: s.b.defers.len(), body_site: site(body), binds }
+    s.match_copy_checks.push(MatchCopyCheck { body: s.cur, base_block: blood.Ordinal.index(entry), join_block: .None, at: site(input), from: MatchCopyFrom.LetElse, arms: [arm] })
+}
+
 /// What may run once a source's staging read is done, in the match's own body: those ops, and the
 /// blocks they sit in.
 priv struct MatchLive { priv ops: Set<u64>, priv blocks: Set<u64> }
@@ -41,9 +50,9 @@ priv fn match_sources_dead(s: State, c: MatchCopyCheck, sources: Vec<MatchCopySo
             let own = k == own_body
             if !own && !match_body_runs(s, own_body, k, live, src) { continue }
             if k == s.cur.to_u64() {
-                if match_source_touched_in(s.b, live, lid, own) { return false }
+                if match_source_touched_in(s.b, live, lid, own, src.part) { return false }
             } else if s.bodies[k].b is .Some(parked) {
-                if match_source_touched_in(parked, live, lid, own) { return false }
+                if match_source_touched_in(parked, live, lid, own, src.part) { return false }
             }
         }
     }
@@ -204,15 +213,28 @@ priv fn match_place_rooted(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, lid: blood.
 }
 
 /// Whether body builder `b` reads or writes local `lid`: anywhere in another body, and in the
-/// match's own (`own`) only on a live op (match_live).
-priv fn match_source_touched_in(b: CfgBuilder, live: MatchLive, lid: blood.LocalId, own: bool) -> bool {
+/// match's own (`own`) only on a live op (match_live) and, when only place `part` matters, one that
+/// overlaps it.
+priv fn match_source_touched_in(b: CfgBuilder, live: MatchLive, lid: blood.LocalId, own: bool, part: Vec<u32>) -> bool {
     for u in b.uses {
-        if match_place_rooted(b.g, u.place, lid) && (!own || live.ops.contains(blood.Ordinal.index(u.op))) { return true }
+        if match_place_rooted(b.g, u.place, lid) && match_part_hit(b.g, u.place, part) && (!own || live.ops.contains(blood.Ordinal.index(u.op))) { return true }
     }
     for oi in 0..b.g.ops.rows.len() {
-        if b.g.ops.rows[oi] is blood.cfg.Op.Fill { dst, .. } && match_place_rooted(b.g, dst, lid) && (!own || live.ops.contains(oi)) { return true }
+        if b.g.ops.rows[oi] is blood.cfg.Op.Fill { dst, .. } && match_place_rooted(b.g, dst, lid) && match_part_hit(b.g, dst, part) && (!own || live.ops.contains(oi)) { return true }
     }
     false
+}
+
+/// Whether place `pid` may overlap the part of its root under the path of fields `part`: it does not
+/// once it takes another field.
+priv fn match_part_hit(g: blood.cfg.Cfg, pid: blood.cfg.PlaceId, part: Vec<u32>) -> bool {
+    let p = blood.Ordinal.index(pid)
+    if p >= g.places.rows.len() { return true }
+    for k in 0..std.num.min(part.len(), g.places.rows[p].steps.len()) {
+        let blood.cfg.Step.Field { index } = g.places.rows[p].steps[k] else { break }
+        if index != part[k] { return false }
+    }
+    true
 }
 
 /// What may run once a source's staging read is done: the staging block's ops past `op_after`,
@@ -280,19 +302,35 @@ pub fn match_copy_drain(env: Env, mut s: State) fails { blood.Rejected, blood.Un
                 // No op roots a write at the binding, so match_copy_find has nothing to find
                 // (match_written_roots). Only the type rule's own refusal is still asked.
                 if !arm_written || !written.contains(mb.local.to_u64()) {
-                    if mb.owned { let _ = call_type_ok(env, mut s, bty, CallTypeRule.Bits, c.at)? }
+                    if mb.owned && !(c.from is .LetElse) { let _ = call_type_ok(env, mut s, bty, CallTypeRule.Bits, c.at)? }
                     continue
                 }
-                if mb.owned && !call_type_ok(env, mut s, bty, CallTypeRule.Bits, c.at)? && match_sources_dead(s, c, mb.sources) { continue }
+                if match_copy_kept(env, mut s, c, mb, bty)? { continue }
                 let lid: blood.LocalId = blood.Ordinal.of(mb.local.to_u64())
                 if match_copy_find(s, c, arm, own_blocks, lid) is .Some(at_site) {
                     fail reject(at_site, blood.Code.CannotMutateImmutableBorrow, [
-                        blood.DiagArg.Word { text: match c.from { .Match => MATCH_COPY_MUT_MSG, .Is => IS_COPY_MUT_MSG } },
+                        blood.DiagArg.Word { text: match c.from { .Match => MATCH_COPY_MUT_MSG, .Is => IS_COPY_MUT_MSG, .LetElse => LET_COPY_MUT_MSG } },
                     ])
                 }
             }
         }
     }
+}
+
+/// Whether mutating binding `mb` in place loses nothing. A `match` or `is` binding must own what it
+/// was read from. A `let ... else` one is a new local for the rest of its block, so it may be
+/// changed as a working copy. Only a non-bits payload is asked about, when the place it was read
+/// from misses the write (MatchWriteLost): match_copy_find then finds a write no one reads.
+priv fn match_copy_kept(env: Env, mut s: State, c: MatchCopyCheck, mb: MatchCopyBind, t: blood.TyId) -> bool fails { blood.Unsupported } {
+    if c.from is .LetElse {
+        if call_type_ok(env, mut s, t, CallTypeRule.Bits, c.at)? { return true }
+        return match mb.lost {
+            .Never => true,
+            .While { sources } => match_sources_dead(s, c, sources),
+            .Always => false,
+        }
+    }
+    mb.owned && !call_type_ok(env, mut s, t, CallTypeRule.Bits, c.at)? && match_sources_dead(s, c, mb.sources)
 }
 
 /// Answers a body's queued detached-copy checks once every read it makes is written (its return
@@ -312,33 +350,36 @@ priv fn match_copy_find(s: State, c: MatchCopyCheck, arm: MatchCopyArm, own_bloc
     for k in 0..n {
         let own = k == c.body.to_u64()
         if k == s.cur.to_u64() {
-            if match_copy_find_in(s.b, s.b.g.types, own_blocks, arm, lid, own) is .Some(hit) { return .Some(hit) }
+            if match_copy_find_in(s, c, k, s.b, own_blocks, arm, lid, own) is .Some(hit) { return .Some(hit) }
         } else if s.bodies[k].b is .Some(parked) {
-            if match_copy_find_in(parked, s.b.g.types, own_blocks, arm, lid, own) is .Some(hit) { return .Some(hit) }
+            if match_copy_find_in(s, c, k, parked, own_blocks, arm, lid, own) is .Some(hit) { return .Some(hit) }
         }
     }
     .None
 }
 
-/// `match_copy_find` in one body's builder. `types` are the shared tables (a parked builder holds
-/// none): the arm's own body is walked over `own_blocks`, any other whole.
-priv fn match_copy_find_in(b: CfgBuilder, types: blood.Types, own_blocks: Vec<u64>, arm: MatchCopyArm, lid: blood.LocalId, own: bool) -> Option<blood.Site> {
+/// `match_copy_find` in body `k`'s builder `b`: the arm's own body is walked over `own_blocks`, any
+/// other whole.
+priv fn match_copy_find_in(s: State, c: MatchCopyCheck, k: u64, b: CfgBuilder, own_blocks: Vec<u64>, arm: MatchCopyArm, lid: blood.LocalId, own: bool) -> Option<blood.Site> {
     if own {
         for bi in own_blocks {
-            if match_copy_find_block(b, types, bi, arm, lid) is .Some(hit) { return .Some(hit) }
+            if match_copy_find_block(s, c, k, b, bi, arm, lid) is .Some(hit) { return .Some(hit) }
         }
     } else {
         for bi in 0..b.blocks.len() {
-            if match_copy_find_block(b, types, bi, arm, lid) is .Some(hit) { return .Some(hit) }
+            if match_copy_find_block(s, c, k, b, bi, arm, lid) is .Some(hit) { return .Some(hit) }
         }
     }
     .None
 }
 
-/// The first op of block `bi` that mutates binding `lid` in place, as a site.
-priv fn match_copy_find_block(b: CfgBuilder, types: blood.Types, bi: u64, arm: MatchCopyArm, lid: blood.LocalId) -> Option<blood.Site> {
+/// The first op of block `bi` that mutates binding `lid` in place, as a site. A `let ... else`
+/// binding's counts only when nothing reads the binding afterwards (match_write_read).
+priv fn match_copy_find_block(s: State, c: MatchCopyCheck, k: u64, b: CfgBuilder, bi: u64, arm: MatchCopyArm, lid: blood.LocalId) -> Option<blood.Site> {
     for op_id in b.blocks[bi].ops {
-        if match_op_mutates_local(b, types, blood.Ordinal.index(op_id), lid) {
+        // The types are the shared tables: a parked builder holds none.
+        if match_op_mutates_local(b, s.b.g.types, blood.Ordinal.index(op_id), lid) {
+            if c.from is .LetElse && match_write_read(s, arm, k == c.body.to_u64(), k, b, bi, blood.Ordinal.index(op_id), lid) { continue }
             return match b.g.op_span(op_id) {
                 .Some(eid) => Option.Some(blood.Site.Expr { id: eid }),
                 .None => Option.Some(arm.body_site),
@@ -346,6 +387,35 @@ priv fn match_copy_find_block(b: CfgBuilder, types: blood.Types, bi: u64, arm: M
         }
     }
     .None
+}
+
+/// Whether anything may read binding `lid` once op `at` in block `bi` of body `k` changed it: a live
+/// use of it there other than a `mut` lend (a defer the arm opened may run any time after), or any
+/// such use in another body, which may run later.
+priv fn match_write_read(s: State, arm: MatchCopyArm, own: bool, k: u64, b: CfgBuilder, bi: u64, at: u64, lid: blood.LocalId) -> bool {
+    let defers: Vec<u64> = if own { [d for d in arm.defer_start..arm.defer_end] } else { [] }
+    let live = match_live(b, MatchCopySource { local: blood.Ordinal.index(lid).to_u32(), op_after: at + 1, block: bi, live: true, defers })
+    if match_local_read_in(b, lid, .Some(live)) { return true }
+    let n = if s.bodies.len() == 0 { 1u64 } else { s.bodies.len() }
+    for j in 0..n {
+        if j == k { continue }
+        if j == s.cur.to_u64() {
+            if match_local_read_in(s.b, lid, .None) { return true }
+        } else if s.bodies[j].b is .Some(parked) {
+            if match_local_read_in(parked, lid, .None) { return true }
+        }
+    }
+    false
+}
+
+/// Whether builder `b` uses local `lid` other than by lending it `mut`, on one of `live`'s ops if given.
+priv fn match_local_read_in(b: CfgBuilder, lid: blood.LocalId, live: Option<MatchLive>) -> bool {
+    for u in b.uses {
+        if !(u.how is blood.cfg.Use.Mut) && match_place_rooted(b.g, u.place, lid) {
+            if !(live is .Some(l)) || l.ops.contains(blood.Ordinal.index(u.op)) { return true }
+        }
+    }
+    false
 }
 
 /// An arm's blocks in the match's own body, the current builder or a parked one: those it reaches

@@ -53,6 +53,11 @@
 //   `1` from C and WebAssembly callers, and bind C functions returning
 //   arbitrary nonzero values (such as Win32 `BOOL`) as an integer instead of
 //   `bool`.
+// - An in-place write to a `let .Some(x) = place else { .. }` payload is now
+//   rejected with `cannot_mutate_immutable_borrow` when nothing reads `x` after
+//   the write and `place` would miss it (it belongs to a `mut` parameter, or to
+//   a local whose matched part is used later). The write changed a detached copy
+//   and was lost. Put the payload back (`place = .Some(move x)`).
 // - iOS host (`pkg/ui/ios/BloodViewController.h`): `initWithCallbacks:` and
 //   `initWithSnapshotURL:callbacks:` now take a trailing
 //   `layoutMode:(BloodIosLayoutMode)` parameter (`initWithCallbacks:layoutMode:`
