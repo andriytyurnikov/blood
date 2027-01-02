@@ -69,12 +69,14 @@ is still used is `live_view`. **Assigning `r.n` changes your local copy and leav
 
 ### 7. Arguments finish before the call takes `mut`
 
-`v.push(v.len())` and `v.push(wipe(mut v))` both work: the arguments run left to right, then `push` takes
-`v`. The first argument must be a local, a `mut` parameter or a field of one. An element such as `xs[0]`,
-or a `mut` argument in a later position, is locked from the start, so later arguments can't change it.
+`v.push(v.len())` and `v.push(wipe(mut v))` work: arguments run left to right, then `push` takes `v`.
+The first argument must be a local, a `mut` parameter or a field of one. An element (`xs[0]`) or a later
+`mut` argument is locked from the start: later ones can't change it.
 
-Passing the same place twice, once as `mut`, is `call_aliases` or `aliased_call_arguments`.
+Passing a place twice, once as `mut`, is `call_aliases` or `aliased_call_arguments`.
 ([`r7`](examples/ownership-spec/r7.blood))
+
+`x += f(mut x)` is `live_view`; run `let n = f(mut x)` first.
 
 ### 8. A `mut` place can be empty for a while
 
