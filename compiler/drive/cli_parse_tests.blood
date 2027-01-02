@@ -290,6 +290,46 @@ test "cli_parse: --self-profile-trace parses before and after verb and requires 
     assert try { pa(["--profile", "check"])?; false } catch { e => e is CliError.UnknownFlag { flag: "--profile" } }
 }
 
+test "cli_parse: an output path that names a Blood source is refused for every flag that writes a file" {
+    let bad: Vec<(str, Vec<str>)> = [
+        ("-o", ["build", "-o", "main.blood"]),
+        ("-o", ["build", "app.main", "--dev", "-o", "./util/u.blood"]),
+        ("-o", ["build", "-o", "/work/app/package.blood"]),
+        // A case-insensitive file system opens `main.blood` under any of these.
+        ("-o", ["build", "-o", "MAIN.BLOOD"]),
+        ("-o", ["build", "-o", "main.\u{1FA78}"]),
+        ("-o", ["build", "lib", "--emit", "cdylib", "-o", "main.blood"]),
+        ("-o", ["build", "lib", "--emit", "staticlib", "-o", "main.blood"]),
+        ("--emit-header", ["build", "lib", "--emit", "cdylib", "--emit-header", "main.blood", "-o", "lib.so"]),
+        ("--emit-header", ["build", "lib", "--emit", "cdylib", "--emit-header=main.blood", "-o", "lib.so"]),
+        ("--self-profile-trace", ["check", "--self-profile-trace", "src/p.blood"]),
+        ("--self-profile-trace", ["check", "--self-profile-trace=package.blood"]),
+        ("--self-profile-trace", ["--self-profile-trace", "src/p.blood", "check"]),
+        ("--self-profile-trace", ["--self-profile-trace=src/p.blood", "check"]),
+        ("--save", ["bench", "--save", "x_bench.blood"]),
+        ("--save", ["profile", "app.main", "--save", "./main.blood"]),
+        ("--folded", ["profile", "app.main", "--sample", "--folded", "main.blood"]),
+    ]
+    let missed: Vec<str> = []
+    for (flag, args) in bad {
+        let text = try { pa(args.clone())?; "accepted" } catch { e => cli_error_message(e) }
+        if !text.contains("$flag names Blood source file '") { missed.push("${std.text.join(args, " ")}: $text") }
+    }
+    assert missed == []
+    let ok: Vec<Vec<str>> = [
+        ["build", "-o", "main"],
+        ["build", "-o", "main.blood.bin"],
+        ["build", "-o", "app.blood/main"],
+        ["build", "-o", "blood"],
+        ["build", "main.blood", "-o", "main"],
+        ["check", "--self-profile", "src/p.blood"],
+        ["check", "--self-profile-trace", "/tmp/a.json", "src/p.blood"],
+        ["bench", "--save", "base", "x_bench.blood"],
+        ["profile", "app.main", "--compare", "old.blood"],
+    ]
+    for args in ok { let _ = pa(args)? }
+}
+
 test "cli_parse: post-verb --self-profile flags follow last-flag-wins argv order" {
     assert pa(["check", "--self-profile-json", "--self-profile"])?.profile is .Text
     assert pa(["check", "--self-profile", "--self-profile-json"])?.profile is .Json

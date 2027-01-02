@@ -501,6 +501,20 @@ priv fn fix_of(verb: str, split: SplitFlags) -> Option<Apply> fails { CliError }
     Option<Apply>.None
 }
 
+/// Whether `flag`'s value is a file the command writes, replacing what is there.
+priv fn flag_writes_file(flag: str) -> bool {
+    flag is "-o" | "--emit-header" | "--self-profile-trace" | "--save" | "--folded"
+}
+
+/// Refuse `flag`'s output path when it names a Blood source or manifest, whether or not the file
+/// exists yet: writing it would destroy the source, or leave a file the next load reads as one.
+/// The name decides, in any letter case since some file systems ignore it: outputs are renamed
+/// into place, so a link with another name is replaced and what it points at is kept.
+priv fn check_output_path(verb: str, flag: str, path: str) fails { CliError } {
+    if !blood.host.has_blood_source_ext(std.text.ascii_lower_str(path)) { return }
+    fail CliError.BadOperand { verb: verb.clone(), arg: path.clone(), want: "$flag names Blood source file '$path', which the output would replace; pass a path that does not end in `.blood`", refusal: true }
+}
+
 /// Return the deduplicated flags from `wanted` present in `split.ordered`, in argv order.
 priv fn ordered_flags_in(split: SplitFlags, wanted: [str]) -> Vec<str> {
     let out: Vec<str> = []
@@ -2194,8 +2208,18 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
         else if tok.starts_with("--format=") { format = parse_format_value(DRIVE_CLI_NAME, tok[9u64..tok.len].clone())?; saw_json_flag = false; continue }
         else if tok == "--self-profile" { profile = ProfileOutput.Text; continue }
         else if tok == "--self-profile-json" { profile = ProfileOutput.Json; continue }
-        else if tok == "--self-profile-trace" { profile = ProfileOutput.Trace { path: cursor_take_value(mut cur, tok)? }; continue }
-        else if tok.starts_with("--self-profile-trace=") { profile = ProfileOutput.Trace { path: tok[21u64..tok.len].clone() }; continue }
+        else if tok == "--self-profile-trace" {
+            let path = cursor_take_value(mut cur, tok)?
+            check_output_path(DRIVE_CLI_NAME, tok, path)?
+            profile = ProfileOutput.Trace { path }
+            continue
+        }
+        else if tok.starts_with("--self-profile-trace=") {
+            let path = tok[21u64..tok.len].clone()
+            check_output_path(DRIVE_CLI_NAME, "--self-profile-trace", path)?
+            profile = ProfileOutput.Trace { path }
+            continue
+        }
         else if tok == "--all-errors" { errors = blood.diag.ErrorLimit.All; continue }
         else if tok.starts_with("-") { fail CliError.UnknownFlag { flag: tok } }
         else { break tok }
@@ -2266,6 +2290,7 @@ pub fn parse_args(args: Vec<str>, default_db: str, default_format: blood.diag.Re
     }
     for entry: (str, Option<str>) in split.ordered {
         let (name, val) = entry
+        if val is .Some(path) && flag_writes_file(name) { check_output_path(verb_word, name, path)? }
         if name == "--json" { format = blood.diag.RenderFormat.Json; saw_json_flag = true }
         else if name == "--format" { format = parse_format_value(verb_word, val ?? "")?; saw_json_flag = false }
         else if name == "--self-profile" { profile = .Text }
