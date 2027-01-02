@@ -405,7 +405,11 @@ priv fn compact_remap_refs(g: Cfg, ops: blood.Column<OpId, Op>, m: IdMap, mut ta
         let scaps: Vec<SplicedCapture> = Vec.with_capacity(sc.captures.len())
         for c in sc.captures {
             match m.opt_place(c.place) {
-                Option.Some(q) => scaps.push(SplicedCapture { place: q, facts: c.facts, row: c.row }),
+                Option.Some(q) => {
+                    let mi = blood.Ordinal.index(c.made)
+                    if mi >= m.ops.len() { fail cfg_malformed() }
+                    scaps.push(SplicedCapture { place: q, facts: c.facts, row: c.row, made: m.ops[mi] ?? fail cfg_malformed() })
+                },
                 Option.None => gone = true,
             }
         }

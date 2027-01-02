@@ -410,7 +410,8 @@ priv fn x_copy(mut x: XOut, mut d: XG, src: Cfg, m: XMap, keep: Vec<bool>, outer
             let captures: Vec<SplicedCapture> = Vec.with_capacity(sc.captures.len())
             for cap in sc.captures {
                 let place = try { MapIds.map_ids(cap.place, ids)? } catch { blood.Unsupported { .. } => fail x_bad() }
-                captures.push(SplicedCapture { place, facts: cap.facts, row: cap.row })
+                let made = c.ops[blood.Ordinal.index(cap.made)] ?? fail x_bad()
+                captures.push(SplicedCapture { place, facts: cap.facts, row: cap.row, made })
             }
             let evidence = try { MapIds.map_ids(sc.evidence, ids)? } catch { blood.Unsupported { .. } => fail x_bad() }
             d.g.spliced_calls.push(SplicedCallSite {

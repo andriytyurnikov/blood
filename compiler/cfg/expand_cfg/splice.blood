@@ -697,7 +697,7 @@ priv fn x_splice_capture_facts(mut x: XOut, d: XG, args: Vec<Arg>, own_def: bloo
                 },
             }
             for cap_at: u64 in 0..uses.len() {
-                scaps.push(blood.cfg.SplicedCapture { place: d.uses[blood.Ordinal.index(uses[cap_at])].place, facts: fact, row: cap_at.to_u32() })
+                scaps.push(blood.cfg.SplicedCapture { place: d.uses[blood.Ordinal.index(uses[cap_at])].place, facts: fact, row: cap_at.to_u32(), made: lit.0 })
             }
         }
     }
@@ -737,7 +737,13 @@ priv fn x_splice_map_locals(mut x: XOut, mut d: XG, mut m: XMap, bi: u64, src: C
             if top_calls.len() + closure_calls > 1 && !(closure_calls == 0 && x_same_defer_call_copies(src, top_calls)) {
                 fail x_needs_callee(callee_def, "${label} calls its block more than once; only one call of a block expands so far", site)
             }
-            let _ = d.dead.insert(lit.0)
+            // The body moves past the arguments evaluated after the literal, so its captures stay
+            // lent from here to the call (`SplicedCapture.made`).
+            if d.g.op_view(lit.0) is Op.Closure { captures } && captures.len() != 0 {
+                blood.put(mut d.g.ops, lit.0, Op.ScopeEnd { locals: [] }) ?? fail x_bad()
+            } else {
+                let _ = d.dead.insert(lit.0)
+            }
             blocks.push((li, lit.1))
             m.alias_targets.push(Option<XAlias>.None)
             m.locals.push(XLocal.Block)

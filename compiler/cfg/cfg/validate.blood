@@ -300,7 +300,10 @@ priv fn cfg_validate_in(g: Cfg, table: blood.Column<blood.ClosureId, CfgClosure>
                 if a.place is .Some(p) && blood.Ordinal.index(p) >= n_places { fail cfg_malformed() }
                 if a.temp is .Some(t) && blood.Ordinal.index(t) >= n_temps { fail cfg_malformed() }
             }
+            if g.spliced_calls[sci].captures.len() != 0 && g.spliced_calls[sci].entry is .None { fail cfg_malformed() }
             for c in g.spliced_calls[sci].captures {
+                let mi = blood.Ordinal.index(c.made)
+                if mi >= n_ops || !(g.ops.rows[mi] is Op.ScopeEnd { locals } && locals.len() == 0) { fail cfg_malformed() }
                 let fi = c.facts.to_u64()
                 if blood.Ordinal.index(c.place) >= n_places || fi >= g.capture_facts.len() || c.row.to_u64() >= g.capture_facts[fi].captures.len() { fail cfg_malformed() }
             }

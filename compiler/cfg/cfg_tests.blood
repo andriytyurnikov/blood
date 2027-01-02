@@ -335,6 +335,7 @@ test "compact renumbers a spliced call's entry past a dropped lower block and ke
     g.evidence.push(blood.Evidence.Bound { param: 0, bound: 0 })
     g.capture_facts.push(CfgClosure { params: [], captures: [blood.Ordinal.of(0)], ret: blood.Ordinal.of(0), body: cfg_validate_base() })
     let dead_op = blood.push_id(mut g.ops, Op.Pure { dst: blood.Ordinal.of(0), scalar: Scalar.Lit { bits: 1 }, args: [], traps: false })
+    let made = blood.push_id(mut g.ops, Op.ScopeEnd { locals: [] })
     let site = SplicedCallSite {
         entry: Option.Some(blood.Ordinal.of(2)),
         span: Option.Some(7u32),
@@ -343,13 +344,13 @@ test "compact renumbers a spliced call's entry past a dropped lower block and ke
             SplicedArg { binder: blood.Binder.View, place: Option.Some(blood.Ordinal.of(0)) },
             SplicedArg { binder: blood.Binder.Move, temp: Option.Some(blood.Ordinal.of(0)) },
         ],
-        captures: [SplicedCapture { place: blood.Ordinal.of(0), facts: 0u32, row: 0u32 }],
+        captures: [SplicedCapture { place: blood.Ordinal.of(0), facts: 0u32, row: 0u32, made }],
         forwarded_caps: 5u32,
         evidence: [blood.Ordinal.of(0)],
     }
     g.spliced_calls.push(site.clone())
     let blocks: Vec<Block> = [
-        Block { ops: [blood.Ordinal.of(0)], term: Term.Goto { to: blood.Ordinal.of(2) }, loop_head: Option<u32>.None },
+        Block { ops: [blood.Ordinal.of(0), made], term: Term.Goto { to: blood.Ordinal.of(2) }, loop_head: Option<u32>.None },
         Block { ops: [dead_op], term: Term.Return { value: blood.Ordinal.of(0) }, loop_head: Option<u32>.None },
         Block { ops: [], term: Term.Return { value: blood.Ordinal.of(0) }, loop_head: Option<u32>.None },
     ]
@@ -357,15 +358,18 @@ test "compact renumbers a spliced call's entry past a dropped lower block and ke
     let table = blood.Column.new<blood.ClosureId, CfgClosure>()
     let _ = compact(mut g, mut blocks, mut uses, Set.new<OpId>(), [], mut table)?
     seal(mut g, blocks, uses)
-    assert g.blocks.rows.len() == 2 && g.ops.rows.len() == 1
+    assert g.blocks.rows.len() == 2 && g.ops.rows.len() == 2
     assert g.blocks.rows[0].term == Term.Goto { to: blood.Ordinal.of(1) }
     assert g.spliced_calls.len() == 1
     let got = g.spliced_calls[0].clone()
     assert got.entry == Option.Some(blood.Ordinal.of<BlockId>(1))
     assert got.evidence.len() == 1 && got.evidence[0] == blood.Ordinal.of<blood.EvidenceId>(0)
     assert got.args.len() == 2 && got.args[0] == site.args[0] && got.args[1] == site.args[1]
-    assert got.captures.len() == 1 && got.captures[0] == site.captures[0]
-    assert got == SplicedCallSite { entry: Option.Some(blood.Ordinal.of(1)), ..site }
+    // The literal's position follows its op past the dropped one.
+    let moved = SplicedCapture { made: blood.Ordinal.of(1), ..site.captures[0] }
+    assert got.captures.len() == 1 && got.captures[0] == moved
+    assert g.op(moved.made) == Op.ScopeEnd { locals: [] }
+    assert got == SplicedCallSite { entry: Option.Some(blood.Ordinal.of(1)), captures: [moved], ..site }
     g.validate()?
 }
 

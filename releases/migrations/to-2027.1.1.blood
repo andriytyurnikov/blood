@@ -38,6 +38,12 @@
 //   (`let n = f(mut x)`), then assign (`x += n`).
 // - Bare enum `T =>` catch arms (including when enum `T` has a same-name
 //   variant `T`) are now rejected; write `T.T =>`, `e: T =>`, or `_: T =>`.
+// - A later argument of an `@inline` call that writes what an earlier closure
+//   argument captured is now rejected with `live_view`
+//   (`call({ => total(v) }, wipe(mut v))`), as for a plain callee. The closure
+//   ran after the write and saw the changed value. Run the write before or
+//   after the call, or capture a `.clone()`. A write to a field the closure
+//   does not load stays accepted.
 // - Incoming foreign `bool` values greater than `1` now trap `assertion_failed`
 //   across FFI crossings (`@export`/`@c_fn`, `extern service` returns and
 //   `mut bool` out-parameters, C callbacks, Objective-C blocks, and Wasm32

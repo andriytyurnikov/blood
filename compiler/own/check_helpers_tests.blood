@@ -171,7 +171,7 @@ fn caller(mut x: Pair, y: str) -> u64 { touch(mut x, y) }
     assert expect_writes_x && !expect_writes_y
     let memo: Option<TypeMemo> = .None
     let expect_out = CheckResult { diags: [] }
-    check_call(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, call_id, args, mut memo, mut expect_out)
+    check_call(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, call_id, args, mut memo, mut expect_out)
     assert expect_out.diags.len() == 0
 
     // Exact boundary (`si == summaries.len() == 1`) and far OOB (`99`, empty summaries).
@@ -186,7 +186,7 @@ fn caller(mut x: Pair, y: str) -> u64 { touch(mut x, y) }
         assert check_writes_path(checked.cfg, checked.domains, checked.oracle, no_site_flags, call_id, x_path) == expect_writes_x
         assert check_writes_path(checked.cfg, checked.domains, checked.oracle, no_site_flags, call_id, y_path) == expect_writes_y
         let out = CheckResult { diags: [] }
-        check_call(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, call_id, args, mut memo, mut out)
+        check_call(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, call_id, args, mut memo, mut out)
         assert check_diags_match(checked.cfg, out.diags, expect_out.diags)
     }
     checked.oracle.summaries = []
@@ -196,7 +196,7 @@ fn caller(mut x: Pair, y: str) -> u64 { touch(mut x, y) }
     assert check_writes_path(checked.cfg, checked.domains, checked.oracle, no_site_flags, call_id, x_path) == expect_writes_x
     assert check_writes_path(checked.cfg, checked.domains, checked.oracle, no_site_flags, call_id, y_path) == expect_writes_y
     let out_empty = CheckResult { diags: [] }
-    check_call(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, call_id, args, mut memo, mut out_empty)
+    check_call(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, call_id, args, mut memo, mut out_empty)
     assert check_diags_match(checked.cfg, out_empty.diags, expect_out.diags)
 
     // Non-empty diagnostic baseline: dropping the summary triggers a live-view rejection; OOB matches it.
@@ -225,18 +225,18 @@ fn caller_live(mut x: Pair) -> u64 { let s: view str = x.a; let n = touch_b(mut 
     lc.oracle.op_sig_idx = Vec.filled(lnops, std.u32.MAX)
     let lmemo: Option<TypeMemo> = .None
     let lexpect = CheckResult { diags: [] }
-    check_call(CheckBodyCtx { g: lc.cfg, env: lp.env, domains: lc.domains, mode: lc.mode, flow: lc.flow, live: lc.live, oracle: lc.oracle }, lcur, lcall_id, largs, mut lmemo, mut lexpect)
+    check_call(CheckBodyCtx { g: lc.cfg, env: lp.env, domains: lc.domains, mode: lc.mode, flow: lc.flow, live: lc.live, oracle: lc.oracle, lent: lent_none() }, lcur, lcall_id, largs, mut lmemo, mut lexpect)
     assert lexpect.diags.len() >= 1
     for bad_idx in [1u32, 99u32] {
         lc.oracle.op_sig_idx = Vec.filled(lnops, bad_idx)
         let lout = CheckResult { diags: [] }
-        check_call(CheckBodyCtx { g: lc.cfg, env: lp.env, domains: lc.domains, mode: lc.mode, flow: lc.flow, live: lc.live, oracle: lc.oracle }, lcur, lcall_id, largs, mut lmemo, mut lout)
+        check_call(CheckBodyCtx { g: lc.cfg, env: lp.env, domains: lc.domains, mode: lc.mode, flow: lc.flow, live: lc.live, oracle: lc.oracle, lent: lent_none() }, lcur, lcall_id, largs, mut lmemo, mut lout)
         assert check_diags_match(lc.cfg, lout.diags, lexpect.diags)
     }
     lc.oracle.summaries = []
     lc.oracle.op_sig_idx = Vec.filled(lnops, 0u32)
     let lout_empty = CheckResult { diags: [] }
-    check_call(CheckBodyCtx { g: lc.cfg, env: lp.env, domains: lc.domains, mode: lc.mode, flow: lc.flow, live: lc.live, oracle: lc.oracle }, lcur, lcall_id, largs, mut lmemo, mut lout_empty)
+    check_call(CheckBodyCtx { g: lc.cfg, env: lp.env, domains: lc.domains, mode: lc.mode, flow: lc.flow, live: lc.live, oracle: lc.oracle, lent: lent_none() }, lcur, lcall_id, largs, mut lmemo, mut lout_empty)
     assert check_diags_match(lc.cfg, lout_empty.diags, lexpect.diags)
 }
 
@@ -301,14 +301,14 @@ fn caller(mut x: str) { let a = 1u64; let _ = a; bump(mut x) }
     checked.live.before_op_active = []
     checked.live.before_op_reserved = []
     let out_empty = CheckResult { diags: [] }
-    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: true, site: .None, refill: .None }, [], mut out_empty)
+    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: true, site: .None, refill: .None }, [], mut out_empty)
     assert out_empty.diags.len() == 0
 
     let stride = mut_li / 64 + 1
     checked.live.loan_stride = stride.to_u32()
     checked.live.before_op_active = Vec.filled(probe_oi * stride + stride - 1, ~0u64)
     let out_short = CheckResult { diags: [] }
-    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: true, site: .None, refill: .None }, [], mut out_short)
+    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: true, site: .None, refill: .None }, [], mut out_short)
     assert out_short.diags.len() == 0
 
     // With an active `Mut` loan at `probe_oi` and `exclusive = false`:
@@ -319,12 +319,12 @@ fn caller(mut x: str) { let a = 1u64; let _ = a; bump(mut x) }
     checked.live.before_op_reserved = Vec.filled(total_words, 0u64)
     own_set(mut checked.live.before_op_reserved, probe_oi * stride, mut_li)
     let out_reserved = CheckResult { diags: [] }
-    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: false, site: .None, refill: .None }, [], mut out_reserved)
+    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: false, site: .None, refill: .None }, [], mut out_reserved)
     assert out_reserved.diags.len() == 0
 
     checked.live.before_op_reserved = []
     let out_unres = CheckResult { diags: [] }
-    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: false, site: .None, refill: .None }, [], mut out_unres)
+    check_exclusive(CheckBodyCtx { g: checked.cfg, env: p.env, domains: checked.domains, mode: checked.mode, flow: checked.flow, live: checked.live, oracle: checked.oracle, lent: lent_none() }, cur, ExclusiveCheck { id: probe_id, path: x_path, exclusive: false, site: .None, refill: .None }, [], mut out_unres)
     assert out_unres.diags.len() == 1
     assert out_unres.diags[0].code is blood.Code.LiveView || out_unres.diags[0].code is blood.Code.CallAliases
 }

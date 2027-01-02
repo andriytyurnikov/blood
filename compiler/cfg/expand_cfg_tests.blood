@@ -2356,6 +2356,21 @@ test "#149 R2: a kept literal body whose closure refs run past its own table is 
     assert (try g.validate()).ok() is Option.None
 }
 
+/// Lends `xp` to a spliced call at `g`'s entry as a view and as a literal's capture, the literal
+/// standing in a block of its own ahead of it.
+priv fn xt_capture_frame(mut g: Cfg, xp: PlaceId) {
+    let made = blood.push_id(mut g.ops, Op.ScopeEnd { locals: [] })
+    blood.Column.append(mut g.spans, Option<u32>.None)
+    let entry = g.entry
+    g.entry = blood.push_id(mut g.blocks, Block { ops: [made], term: Term.Goto { to: entry }, loop_head: Option<u32>.None })
+    g.spliced_calls = [SplicedCallSite {
+        entry: Option.Some(entry)
+        callee: blood.Callee.Slot { slot: 0 }
+        args: [SplicedArg { binder: blood.Binder.View, place: Option.Some(xp) }]
+        captures: [SplicedCapture { place: xp, facts: 0, row: 0, made }]
+    }]
+}
+
 /// `x` lent as a view to a spliced call whose block literal's facts cannot be built (it calls a
 /// local that holds no closure), the literal writing `x` first when `writes`: returns the graph,
 /// with the frame and kept body set by hand.
@@ -2384,7 +2399,7 @@ priv fn xt_unknown_capture_frame(writes: bool) -> Cfg fails { blood.Unsupported 
     // The kept body holds its own tables (`f` is a row only of its local table).
     // The literal `|| { x = 1; f() }` (`|| { x; f() }`) captured `x` as a block literal does: a view.
     g.capture_facts = [CfgClosure { params: [], captures: [x], capture_modes: [blood.Binder.View], ret: blood.Ordinal.of(0), body }]
-    g.spliced_calls = [SplicedCallSite { callee: blood.Callee.Slot { slot: 0 }, args: [SplicedArg { binder: blood.Binder.View, place: Option.Some(xp) }], captures: [SplicedCapture { place: xp, facts: 0, row: 0 }] }]
+    xt_capture_frame(mut g, xp)
     g
 }
 
@@ -2430,7 +2445,7 @@ priv fn xt_unknown_capture_swap() -> Cfg fails { blood.Unsupported } {
     b.return_value(bu)?
     let g = b.finish(blood.Sigs.empty())?
     g.capture_facts = [CfgClosure { params: [], captures: [x], capture_modes: [blood.Binder.View], ret: blood.Ordinal.of(0), body }]
-    g.spliced_calls = [SplicedCallSite { callee: blood.Callee.Slot { slot: 0 }, args: [SplicedArg { binder: blood.Binder.View, place: Option.Some(xp) }], captures: [SplicedCapture { place: xp, facts: 0, row: 0 }] }]
+    xt_capture_frame(mut g, xp)
     g
 }
 
@@ -2452,7 +2467,7 @@ priv fn xt_unknown_capture_value(ty: u64) -> Cfg fails { blood.Unsupported } {
     b.return_value(bu)?
     let g = b.finish(blood.Sigs.empty())?
     g.capture_facts = [CfgClosure { params: [], captures: [x], capture_modes: [blood.Binder.View], ret: blood.Ordinal.of(0), body }]
-    g.spliced_calls = [SplicedCallSite { callee: blood.Callee.Slot { slot: 0 }, args: [SplicedArg { binder: blood.Binder.View, place: Option.Some(xp) }], captures: [SplicedCapture { place: xp, facts: 0, row: 0 }] }]
+    xt_capture_frame(mut g, xp)
     g
 }
 
