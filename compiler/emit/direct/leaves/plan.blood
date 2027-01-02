@@ -542,6 +542,7 @@ priv struct ReleaseLeafScope {
     priv mode: ReleaseLeafMode
     priv kept_n: u64
     priv inspect_buckets: Set<ShardBucket> = Set.new()
+    priv closure_leaves: bool = false
 }
 
 /// Subset of `acyclic` safe to mirror under `ReleaseLeafMode.LtoAlwaysInline`: `@inline(always)`
@@ -646,7 +647,7 @@ priv fn emit_direct_select_release_leaves(
         }
     }
     let acyclic = emit_direct_acyclic_from_calls(elig_ids, elig_calls, unit_by_id, elig_of_at, w_n)
-    let ReleaseLeafScope { mode, kept_n, inspect_buckets } = move scope
+    let ReleaseLeafScope { mode, kept_n, inspect_buckets, closure_leaves } = move scope
     let always_acyclic: Option<Set<blood.link.UnitId>> = if mode is .LtoAlwaysInline {
         .Some(emit_direct_lto_always_acyclic(inp, all[0u64..kept_n], acyclic, elig_meta, rt_by_name))
     } else {
@@ -658,6 +659,7 @@ priv fn emit_direct_select_release_leaves(
         bucket_of_at: move bucket_of_at,
         always_acyclic,
         inspect_buckets,
+        closure_leaves,
     }
     // The planner's index is borrowed, never cloned; only a hand-built input builds its own.
     let (leaf_pool, leaf_idxs_by_bucket, digests_by_bucket) = match inp.dep_index {
@@ -713,6 +715,8 @@ priv fn emit_direct_plan_release_leaves_prep_on(plan: ShardPlan, inp: DirectEmit
     // Under Release LTO, `@export` buckets stay `.InspectOnly` with full leaf picks for wrapper
     // checks; optimized non-`-Oz` builds mirror only `@inline(always)` leaves into other shards so
     // pre-link optimization inlines and eliminates them before ThinLTO writes module summaries.
+    // ThinLTO shards also mirror the closure-taking leaves they hand closures to, because ThinLTO
+    // never imports a closure body that is only named by address.
     let leaf_emit: compiler.LeafEmitMode = if leaf_mode is .LtoInspectOnly { .InspectOnly } else { .Emit }
     let (leaf_pool, leaf_idxs_by_bucket, digests_by_bucket) = match leaf_mode {
         .LtoInspectOnly => {
@@ -728,7 +732,10 @@ priv fn emit_direct_plan_release_leaves_prep_on(plan: ShardPlan, inp: DirectEmit
             for b in emit_direct_export_buckets(fn_buckets, bucket_of_at, unit_by_id, inp.export_units) {
                 let _ = inspect_only_buckets.insert(b)
             }
-            let scope = ReleaseLeafScope { mode: leaf_mode, kept_n, inspect_buckets: inspect_only_buckets.clone() }
+            let scope = ReleaseLeafScope {
+                mode: leaf_mode, kept_n, inspect_buckets: inspect_only_buckets.clone(),
+                closure_leaves: emit_release_lto_mode(inp.purpose, inp.cc) is .Thin,
+            }
             emit_direct_select_release_leaves(inp, all, unit_by_id, bucket_units, move bucket_of_at, fn_buckets, rt_by_name, w_n, move scope)?
         }
         .All => {

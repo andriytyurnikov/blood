@@ -1,6 +1,6 @@
 /// Regression tests for Release LTO `@inline(always)` cross-shard leaf mirroring, including
-/// optimization-level gating, address-taken and runtime-binding exclusions, and `@export`
-/// bucket `InspectOnly` preservation.
+/// optimization-level gating, address-taken and runtime-binding exclusions, `@export`
+/// bucket `InspectOnly` preservation, and the closure-taking leaves of a ThinLTO bucket.
 namespace blood.emit
 
 priv fn lto_t_cc(target: str, flags: Vec<str>) -> CcIdentity {
@@ -206,4 +206,107 @@ test "Release LTO -O3 emits @inline(always) leaves in plain shards and keeps @ex
     assert ir1.contains("ret i64 11")
     assert !ir1.contains("ret i64 22")
     assert ir1.contains("declare hidden fastcc noundef i64 ")
+}
+
+test "a ThinLTO bucket mirrors only the closure-taking leaves its closure-handling members reach" {
+    let caller_id = ed_sel_id("bench.demo.cl_caller")
+    let plain_caller_id = ed_sel_id("bench.demo.cl_plain_caller")
+    let forward_id = ed_sel_id("pkg.demo.cl_forward")
+    let all_id = ed_sel_id("pkg.demo.cl_all")
+    let ordinary_id = ed_sel_id("pkg.demo.cl_ordinary")
+    let big_id = ed_sel_id("pkg.demo.cl_big")
+    let callees: Vec<blood.link.UnitId> = [forward_id, ordinary_id, big_id]
+    let all: Vec<DirectFnUnit> = [
+        ed_sel_unit("caller", caller_id, callees),
+        ed_sel_unit("plain_caller", plain_caller_id, callees),
+        ed_sel_unit("forward", forward_id, [all_id]),
+        ed_sel_unit("all", all_id, []),
+        ed_sel_unit("ordinary", ordinary_id, []),
+        ed_sel_unit("big", big_id, []),
+    ]
+    for i in [0u64, 2u64, 3u64, 5u64] {
+        all[i].unit.types.push(compiler.BirTypeNode.Closure { params: [], ret: 0, forwards_fails: false })
+    }
+    let acyclic = Set.new<blood.link.UnitId>()
+    for i in 2..all.len() { let _ = acyclic.insert(all[i].id) }
+    let meta = Map.new<blood.link.UnitId, LeafMeta>()
+    let all_wops = Map.new<blood.link.UnitId, u64>()
+    all_wops.insert(caller_id, 12)
+    all_wops.insert(plain_caller_id, 12)
+    let sized: Vec<(blood.link.UnitId, u64)> = [(forward_id, 8), (all_id, 50), (ordinary_id, 8), (big_id, DIRECT_SHARD_TIER2_FLOOR_WOPS)]
+    for (id, ops) in sized {
+        meta.insert(id, LeafMeta { ops, flags: 0 })
+        all_wops.insert(id, ops)
+    }
+    let calls = Map.new<blood.link.UnitId, Vec<blood.link.UnitId>>()
+    calls.insert(forward_id, [all_id])
+    let sel = LeafSelect {
+        acyclic, meta, calls, all_wops, rt_leaf_ids: [], rt_leaf_set: Set.new<blood.link.UnitId>(),
+        always_acyclic: .Some(Set.new<blood.link.UnitId>()), closure_leaves: true,
+    }
+    let index = leaf_test_unit_index(all.view_of())
+    let labels = leaf_test_labels(all.len())
+    let rt_names = Map.new<str, blood.link.UnitId>()
+    let bucket = ShardBucket.body(0)
+    // `ordinary` is ThinLTO's to import, and `big` no longer fits once `forward` is charged.
+    assert emit_direct_bucket_leaf_ids_for(bucket, [0], all.view_of(), index, sel, labels, rt_names, .None)? == [forward_id, all_id]
+    // A member that handles no closure mirrors nothing, and neither does a cold one.
+    assert emit_direct_bucket_leaf_ids_for(bucket, [1], all.view_of(), index, sel, labels, rt_names, .None)?.len() == 0
+    let cold = leaf_test_labels(all.len())
+    cold.cold[0] = true
+    assert emit_direct_bucket_leaf_ids_for(bucket, [0], all.view_of(), index, sel, cold, rt_names, .None)?.len() == 0
+    // With call sites at hand, a helper the member only names by address is not mirrored.
+    let named = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
+    named.insert(caller_id, [(forward_id, 0, 0), (all_id, 1, 0)])
+    assert emit_direct_bucket_leaf_ids_for(bucket, [0], all.view_of(), index, sel, labels, rt_names, .Some(named))? == [all_id]
+    // An `@inline(always)` forwarder is already mirrored: it is not taken twice, and what it forwards to still is.
+    let always = Set.new<blood.link.UnitId>()
+    let _ = always.insert(forward_id)
+    let sel_always = LeafSelect { always_acyclic: .Some(always), ..sel.clone() }
+    sel_always.meta.insert(forward_id, LeafMeta { ops: 8, flags: LEAF_ALWAYS })
+    let calls_forward = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
+    calls_forward.insert(caller_id, [(forward_id, 1, 0)])
+    assert emit_direct_bucket_leaf_ids_for(bucket, [0], all.view_of(), index, sel_always, labels, rt_names, .Some(calls_forward))? == [forward_id, all_id]
+    // Full LTO adds no closure-taking leaves.
+    let sel_full_lto = LeafSelect { closure_leaves: false, ..sel.clone() }
+    assert emit_direct_bucket_leaf_ids_for(bucket, [0], all.view_of(), index, sel_full_lto, labels, rt_names, .None)?.len() == 0
+    // A bucket holding an exported unit keeps the full policy, which mirrors `ordinary` too.
+    let full = Set.new<ShardBucket>()
+    let _ = full.insert(bucket)
+    let sel_full = LeafSelect { inspect_buckets: full, ..sel }
+    let held = Map.new<blood.link.UnitId, Vec<(blood.link.UnitId, u64, u64)>>()
+    held.insert(caller_id, [(forward_id, 1, 0), (ordinary_id, 1, 0), (big_id, 1, 0)])
+    assert emit_direct_bucket_leaf_ids_for(bucket, [0], all.view_of(), index, sel_full, labels, rt_names, .Some(held))?.contains(ordinary_id)
+}
+
+test "ThinLTO emits closure-taking leaves outside export shards and only inspects them inside" {
+    let target = blood.drive_core.host_target_triple()
+    let caller_id = ed_sel_id("demo.tc_caller")
+    let all_id = ed_sel_id("demo.tc_all")
+    let caller = ed_u64_fn_unit(
+        "demo.tc_caller", 15400, ed_u64_calls_distinct_fn(1), [.Here, .Here],
+        [.Some(ed_hash(15400)), .Some(ed_hash(15401))],
+        [.Some(.Unit { id: caller_id }), .Some(.Unit { id: all_id })],
+    )?
+    let leaf = ed_u64_fn_unit(
+        "demo.tc_all", 15401, ed_u64_n_const_fn(4, false), [.Here], [.Some(ed_hash(15401))], [.Some(.Unit { id: all_id })],
+    )?
+    let closure = compiler.BirTypeNode.Closure { params: [], ret: 0, forwards_fails: false }
+    caller.unit.types.push(closure.clone())
+    leaf.unit.types.push(closure)
+    let entries: Vec<(DirectFnUnit, u8, blood.link.CalleeAbi)> = [(caller, 0, ed_u64_abi(caller_id)), (leaf, 1, ed_u64_abi(all_id))]
+    let (plan, base, _, _) = ed_buf_build_plan(target, .Program, .Release, entries, 0)?
+    let home = ShardBucket.body(0)
+    let cc = CcIdentity { version: "test", target: target.clone(), flags: ["-O3", "-flto=thin"] }
+    let thin = DirectEmitInput { cc: cc.clone(), ..base.clone() }
+    let rl_thin = emit_direct_plan_release_leaves(plan, mut thin)?
+    assert [u.id for u in rl_thin.leaf_pool] == [all_id]
+    assert emit_direct_bucket_leaf_emit(rl_thin, home) is .Emit
+    let exported = DirectEmitInput { cc, export_units: [caller_id], ..base.clone() }
+    let rl_exp = emit_direct_plan_release_leaves(plan, mut exported)?
+    assert rl_exp.leaf_idxs_by_bucket.contains(home)
+    assert emit_direct_bucket_leaf_emit(rl_exp, home) is .InspectOnly
+    let full = DirectEmitInput { cc: CcIdentity { version: "test", target, flags: ["-O3", "-flto=full"] }, ..base }
+    let rl_full = emit_direct_plan_release_leaves(plan, mut full)?
+    assert rl_full.leaf_pool.len() == 0
 }
